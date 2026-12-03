@@ -1,0 +1,1238 @@
+#!/usr/bin/env python3
+"""ccm - Claude Code on several subscription accounts.
+
+Run `ccm` instead of `claude`. When the account in use hits its usage limit,
+ccm closes Claude Code and resumes the same session on the next account that
+still has quota. Setup and commands: `ccm help`.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+VERSION = "1.0.0"
+MAIN = "main"
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+
+# Entries of the main config dir that every account reaches through a symlink:
+# settings, plugins, memory and session history stay one set for all accounts.
+# Login, .claude.json, caches and daemon state stay per account.
+SHARED = (
+    "CLAUDE.md", "settings.json", "keybindings.json", "commands", "agents", "skills",
+    "hooks", "plugins", "output-styles", "themes", "projects", "file-history", "todos",
+    "plans", "tasks", "teams", "history.jsonl", "shell-snapshots", "session-env",
+    "agent-memory", "ide", "mods",
+)
+# Created in the main dir when missing, so an account never starts a private copy.
+ENSURE_DIRS = ("projects", "file-history", "todos", "plans", "tasks", "shell-snapshots", "session-env", "ide")
+ENSURE_FILES = ("history.jsonl",)
+
+# Keys of the main .claude.json a new account starts with; the rest is account state.
+SEED_KEYS = (
+    "mcpServers", "hasCompletedOnboarding", "lastOnboardingVersion", "lastReleaseNotesSeen",
+    "autoUpdates", "autoUpdatesProtectedForNative", "installMethod", "shiftEnterKeyBindingInstalled",
+    "hasIdeOnboardingBeenShown", "autoConnectIde", "githubRepoPaths",
+    "hasCompletedClaudeInChromeOnboarding", "claudeInChromeDefaultEnabled", "theme",
+)
+PROJECT_KEYS = (
+    "allowedTools", "mcpServers", "enabledMcpjsonServers", "disabledMcpjsonServers",
+    "enableAllProjectMcpServers", "hasTrustDialogAccepted", "hasCompletedProjectOnboarding",
+)
+
+# Flags that pick, name or place a session: the resume on the next account does that itself.
+DROP_ON_RESUME = {
+    "-c", "--continue", "-r", "--resume", "--session-id", "--fork-session", "--from-pr",
+    "--teleport", "--cloud", "-n", "--name", "-w", "--worktree", "--tmux", "--file",
+    "--bg", "--background",
+}
+# Used when `claude --help` cannot be read.
+FALLBACK_ARITY = {
+    "--add-dir": "variadic", "--allowedTools": "variadic", "--allowed-tools": "variadic",
+    "--disallowedTools": "variadic", "--disallowed-tools": "variadic", "--tools": "variadic",
+    "--mcp-config": "variadic", "--betas": "variadic", "--file": "variadic",
+    "--model": "required", "--fallback-model": "required", "--permission-mode": "required",
+    "--settings": "required", "--setting-sources": "required", "--agent": "required",
+    "--agents": "required", "--append-system-prompt": "required", "--system-prompt": "required",
+    "--effort": "required", "--session-id": "required", "-n": "required", "--name": "required",
+    "--output-format": "required", "--input-format": "required", "--plugin-dir": "required",
+    "--debug-file": "required", "--max-budget-usd": "required", "--json-schema": "required",
+    "-r": "optional", "--resume": "optional", "-d": "optional", "--debug": "optional",
+    "-w": "optional", "--worktree": "optional", "--from-pr": "optional", "--teleport": "optional",
+    "--remote-control": "optional", "--cloud": "optional",
+}
+HELP_LINE = re.compile(r"^  (-[-\w]*(?:, -[-\w]+)*)(?: ([<\[][^>\]]*[>\]]))?(?: {2,}|$)")
+
+DEFAULT_RESUME_PROMPT = (
+    "Continue from where you stopped. The previous turn was cut off by a usage limit "
+    "and this session has moved to another account."
+)
+PROBE_ARGS = [
+    "-p", "Reply with: ok", "--model", "haiku", "--output-format", "stream-json", "--verbose",
+    "--max-turns", "1", "--no-session-persistence", "--setting-sources", "project",
+    "--strict-mcp-config", "--disable-slash-commands",
+]
+OK_STATUSES = (None, "allowed", "allowed_warning")
+SHORT_COOLDOWN = 10 * 60
+TERM_GRACE = 15.0
+
+
+class CcmError(Exception):
+    pass
+
+
+def die(msg):
+    raise CcmError(msg)
+
+
+def say(msg):
+    print(f"[ccm] {msg}", file=sys.stderr, flush=True)
+
+
+def env_float(name, default):
+    try:
+        return float(os.environ.get(name, ""))
+    except ValueError:
+        return default
+
+
+def kill_delay():
+    return env_float("CCM_KILL_DELAY", 2.0)
+
+
+def cooldown():
+    return env_float("CCM_COOLDOWN_MIN", 30.0) * 60
+
+
+def resume_prompt():
+    return os.environ.get("CCM_RESUME_PROMPT") or DEFAULT_RESUME_PROMPT
+
+
+# ---------------------------------------------------------------- paths
+
+def _env_path(var):
+    value = os.environ.get(var)
+    return Path(value).expanduser() if value else None
+
+
+def ccm_home():
+    return _env_path("CCM_HOME") or Path.home() / ".claude-accounts"
+
+
+def accounts_dir():
+    return ccm_home() / "accounts"
+
+
+def state_dir():
+    return ccm_home() / "state"
+
+
+def marks_dir():
+    return state_dir() / "marks"
+
+
+def run_dir():
+    return state_dir() / "run"
+
+
+def bin_dir():
+    return _env_path("CCM_BIN_DIR") or Path.home() / ".local" / "bin"
+
+
+def _inside(path, parent):
+    try:
+        Path(os.path.realpath(path)).relative_to(os.path.realpath(parent))
+        return True
+    except ValueError:
+        return False
+
+
+def main_location():
+    """Config dir of the main account, and whether it is launched with CLAUDE_CONFIG_DIR set."""
+    value = os.environ.get("CCM_MAIN_DIR")
+    if value:
+        return Path(value), os.environ.get("CCM_MAIN_EXPLICIT") == "1"
+    value = _env_path("CLAUDE_CONFIG_DIR")
+    if value and not _inside(value, accounts_dir()):
+        return value, True
+    return Path.home() / ".claude", False
+
+
+def main_dir():
+    return main_location()[0]
+
+
+def account_dir(name):
+    return main_dir() if name == MAIN else accounts_dir() / name
+
+
+def global_config_path(name):
+    # Claude Code keeps .claude.json in $HOME unless CLAUDE_CONFIG_DIR is set.
+    explicit = main_location()[1]
+    if name == MAIN and not explicit:
+        return Path.home() / ".claude.json"
+    return account_dir(name) / ".claude.json"
+
+
+def settings_path():
+    return main_dir() / "settings.json"
+
+
+# ---------------------------------------------------------------- accounts
+
+def natural_key(text):
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", text)]
+
+
+def list_accounts():
+    names = []
+    if accounts_dir().is_dir():
+        names = [
+            p.name for p in accounts_dir().iterdir()
+            if p.is_dir() and not p.is_symlink() and NAME_RE.match(p.name) and p.name != MAIN
+        ]
+    return [MAIN] + sorted(names, key=natural_key)
+
+
+def require_account(name):
+    accounts = list_accounts()
+    if name not in accounts:
+        die(f"no account '{name}'. Accounts: {', '.join(accounts)}")
+    return name
+
+
+def account_env(name):
+    env = dict(os.environ)
+    for key in ("CCM_WRAPPER_PID", "CCM_ACCOUNT"):
+        env.pop(key, None)
+    directory, explicit = main_location()
+    env["CCM_MAIN_DIR"] = str(directory)
+    env["CCM_MAIN_EXPLICIT"] = "1" if explicit else "0"
+    if name == MAIN and not explicit:
+        env.pop("CLAUDE_CONFIG_DIR", None)
+    else:
+        env["CLAUDE_CONFIG_DIR"] = str(account_dir(name))
+    return env
+
+
+def claude_bin():
+    found = os.environ.get("CCM_CLAUDE_BIN") or shutil.which("claude")
+    if not found:
+        die("claude is not on PATH. Install Claude Code first: https://code.claude.com/docs/en/setup")
+    return found
+
+
+# ---------------------------------------------------------------- files
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_text_atomic(path, text, mode=0o600):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, str(path))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def write_json(path, data, mode=0o600):
+    write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", mode)
+
+
+# ---------------------------------------------------------------- state
+
+def current_path():
+    return state_dir() / "current"
+
+
+def read_current(accounts):
+    try:
+        name = current_path().read_text().strip()
+    except OSError:
+        name = MAIN
+    return name if name in accounts else MAIN
+
+
+def write_current(name):
+    write_text_atomic(current_path(), name + "\n", 0o644)
+
+
+def mark_path(name):
+    return marks_dir() / f"{name}.json"
+
+
+def read_mark(name):
+    mark = read_json(mark_path(name), None)
+    return mark if isinstance(mark, dict) else None
+
+
+def limited_until(name, now=None):
+    mark = read_mark(name)
+    now = time.time() if now is None else now
+    try:
+        until = float(mark.get("until", 0)) if mark else 0.0
+    except (TypeError, ValueError):
+        until = 0.0
+    return until if until > now else None
+
+
+def set_mark(name, until, reason, source):
+    old = read_mark(name)
+    since = old.get("since") if old and source == "probe" else None
+    write_json(mark_path(name), {
+        "until": until, "since": since or time.time(), "reason": reason, "source": source,
+    })
+
+
+def run_file(wrapper_pid):
+    return run_dir() / f"{wrapper_pid}.json"
+
+
+# ---------------------------------------------------------------- account dirs
+
+def link_shared(name, create=True):
+    """Points the account's shared entries at the main dir; returns entries that could not be linked."""
+    main = main_dir()
+    profile = account_dir(name)
+    if create:
+        profile.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for item in ENSURE_DIRS:
+            (main / item).mkdir(parents=True, exist_ok=True)
+        for item in ENSURE_FILES:
+            (main / item).touch(exist_ok=True)
+    extra = [x.strip() for x in os.environ.get("CCM_SHARE_EXTRA", "").split(",") if x.strip()]
+    conflicts = []
+    for item in list(SHARED) + extra:
+        src = main / item
+        dst = profile / item
+        if not os.path.lexists(src):
+            continue
+        if dst.is_symlink():
+            if os.readlink(dst) != str(src):
+                conflicts.append(item)
+            continue
+        if os.path.lexists(dst):
+            conflicts.append(item)
+            continue
+        if create:
+            dst.symlink_to(src)
+        else:
+            conflicts.append(item)
+    return conflicts
+
+
+def filtered_projects(projects):
+    result = {}
+    if isinstance(projects, dict):
+        for path, entry in projects.items():
+            if isinstance(entry, dict):
+                kept = {k: entry[k] for k in PROJECT_KEYS if k in entry}
+                if kept:
+                    result[path] = kept
+    return result
+
+
+def seed_config(name):
+    path = global_config_path(name)
+    if path.exists():
+        return
+    main_cfg = read_json(global_config_path(MAIN), {})
+    if not isinstance(main_cfg, dict):
+        main_cfg = {}
+    seed = {k: main_cfg[k] for k in SEED_KEYS if k in main_cfg}
+    seed["projects"] = filtered_projects(main_cfg.get("projects"))
+    write_json(path, seed)
+
+
+def sync_config(name):
+    main_cfg = read_json(global_config_path(MAIN), {})
+    path = global_config_path(name)
+    cfg = read_json(path, {})
+    if not isinstance(main_cfg, dict) or not isinstance(cfg, dict):
+        return False
+    if "mcpServers" in main_cfg:
+        cfg["mcpServers"] = main_cfg["mcpServers"]
+    else:
+        cfg.pop("mcpServers", None)
+    projects = cfg.get("projects") if isinstance(cfg.get("projects"), dict) else {}
+    for project, entry in filtered_projects(main_cfg.get("projects")).items():
+        merged = dict(projects.get(project) or {})
+        merged.update(entry)
+        projects[project] = merged
+    cfg["projects"] = projects
+    write_json(path, cfg)
+    return True
+
+
+def carry_trust(name, cwd):
+    """Copies the main account's trust of cwd, so a resumed session does not stop at the trust dialog."""
+    if name == MAIN:
+        return
+    main_projects = (read_json(global_config_path(MAIN), {}) or {}).get("projects") or {}
+    trusted = []
+    path = os.path.realpath(cwd)
+    while True:
+        entry = main_projects.get(path)
+        if isinstance(entry, dict) and entry.get("hasTrustDialogAccepted"):
+            trusted.append(path)
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    if not trusted:
+        return
+    cfg_path = global_config_path(name)
+    cfg = read_json(cfg_path, {})
+    if not isinstance(cfg, dict):
+        return
+    projects = cfg.setdefault("projects", {})
+    changed = False
+    for project in trusted:
+        entry = projects.setdefault(project, {})
+        if isinstance(entry, dict) and not entry.get("hasTrustDialogAccepted"):
+            entry["hasTrustDialogAccepted"] = True
+            changed = True
+    if changed:
+        write_json(cfg_path, cfg)
+
+
+def prepare_account(name):
+    if name == MAIN:
+        return []
+    conflicts = link_shared(name)
+    seed_config(name)
+    return conflicts
+
+
+def remove_account_dir(path):
+    if path.is_symlink() or not _inside(path, accounts_dir()) or os.path.realpath(path) == os.path.realpath(accounts_dir()):
+        die(f"refusing to delete {path}")
+    for entry in path.iterdir():
+        if entry.is_symlink():
+            entry.unlink()
+    shutil.rmtree(path)
+
+
+# ---------------------------------------------------------------- settings.json
+
+def load_settings():
+    path = settings_path()
+    real = Path(os.path.realpath(path))
+    if not real.exists():
+        return real, {}, None
+    text = real.read_text()
+    if not text.strip():
+        return real, {}, text
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        die(f"{path} is not valid JSON ({exc}); fix it and run again")
+    if not isinstance(data, dict):
+        die(f"{path} must hold a JSON object")
+    return real, data, text
+
+
+def save_settings(real, data, old_text):
+    if old_text is not None and old_text.strip() and json.loads(old_text) == data:
+        return False
+    if old_text:
+        backup = real.with_name(real.name + time.strftime(".bak-ccm-%Y%m%d-%H%M%S"))
+        backup.write_text(old_text)
+    mode = stat.S_IMODE(real.stat().st_mode) if real.exists() else 0o644
+    write_json(real, data, mode)
+    return True
+
+
+def is_ccm_hook(hook):
+    return isinstance(hook, dict) and bool(re.search(r"(^|/)ccm'?\s+hook\s*$", str(hook.get("command", ""))))
+
+
+def strip_ccm_hooks(data):
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict) or not isinstance(hooks.get("StopFailure"), list):
+        return
+    groups = []
+    for group in hooks["StopFailure"]:
+        if isinstance(group, dict) and isinstance(group.get("hooks"), list):
+            kept = [h for h in group["hooks"] if not is_ccm_hook(h)]
+            if not kept:
+                continue
+            group = dict(group, hooks=kept)
+        groups.append(group)
+    if groups:
+        hooks["StopFailure"] = groups
+    else:
+        hooks.pop("StopFailure")
+    if not hooks:
+        data.pop("hooks")
+
+
+def has_ccm_hook(data):
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    groups = hooks.get("StopFailure") if isinstance(hooks, dict) else None
+    return any(
+        isinstance(g, dict) and any(is_ccm_hook(h) for h in g.get("hooks") or [])
+        for g in groups or []
+    )
+
+
+def hook_command(path):
+    return f"{shlex.quote(str(path))} hook"
+
+
+# ---------------------------------------------------------------- claude CLI
+
+def auth_status(name, claude):
+    try:
+        out = subprocess.run(
+            [claude, "auth", "status", "--json"], env=account_env(name), capture_output=True,
+            text=True, timeout=30, stdin=subprocess.DEVNULL,
+        ).stdout
+        data = json.loads(out)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
+def probe(name, claude, timeout=60):
+    """One tiny Haiku request; returns its rate_limit_info (windows, statuses, reset times)."""
+    env = account_env(name)
+    env.update(CLAUDE_CODE_MAX_RETRIES="0", CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS="0")
+    # One fixed, empty working dir: Claude Code adds a projects/ entry for every new cwd.
+    cwd = state_dir() / "probe"
+    try:
+        cwd.mkdir(parents=True, exist_ok=True)
+        out = subprocess.run(
+            [claude] + PROBE_ARGS, cwd=str(cwd), env=env, capture_output=True, text=True,
+            timeout=timeout, stdin=subprocess.DEVNULL,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    info = None
+    for line in out.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "rate_limit_event" \
+                and isinstance(event.get("rate_limit_info"), dict):
+            info = event["rate_limit_info"]
+    return info
+
+
+def _epoch(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value / 1000 if value > 1e12 else value
+
+
+def limit_until(info):
+    """When every rejected window has reset, or None when nothing is rejected."""
+    resets = []
+    windows = info.get("unifiedWindows")
+    if isinstance(windows, dict):
+        for window in windows.values():
+            if isinstance(window, dict) and window.get("status") not in OK_STATUSES:
+                reset = _epoch(window.get("resetsAt"))
+                if reset:
+                    resets.append(reset)
+    if not resets and info.get("status") not in OK_STATUSES:
+        reset = _epoch(info.get("resetsAt"))
+        if reset:
+            resets.append(reset)
+    return max(resets) if resets else None
+
+
+def refine_mark(name, reason, claude):
+    info = probe(name, claude)
+    if info is None:
+        return
+    until = limit_until(info)
+    set_mark(name, until or time.time() + SHORT_COOLDOWN, reason, "probe")
+
+
+def parse_arity(help_text):
+    arity = {}
+    for line in help_text.splitlines():
+        match = HELP_LINE.match(line)
+        if not match:
+            continue
+        value = match.group(2)
+        if not value:
+            kind = "flag"
+        elif value.startswith("<"):
+            kind = "variadic" if value.endswith("...>") else "required"
+        else:
+            kind = "variadic" if value.endswith("...]") else "optional"
+        for flag in match.group(1).split(","):
+            arity[flag.strip()] = kind
+    return arity
+
+
+def option_arity(claude):
+    arity = dict(FALLBACK_ARITY)
+    try:
+        out = subprocess.run(
+            [claude, "--help"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return arity
+    parsed = parse_arity(out)
+    if len(parsed) >= 10:
+        arity.update(parsed)
+    return arity
+
+
+def carry_flags(args, arity):
+    """The user's flags without the prompt and the session-picking flags."""
+    out = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            break
+        if not arg.startswith("-") or arg == "-":
+            i += 1
+            continue
+        name, has_value, _ = arg.partition("=")
+        kind = arity.get(name, "flag")
+        taken = [arg]
+        i += 1
+        if not has_value:
+            if kind == "required" and i < len(args):
+                taken.append(args[i])
+                i += 1
+            elif kind == "optional" and i < len(args) and not args[i].startswith("-"):
+                taken.append(args[i])
+                i += 1
+            elif kind == "variadic":
+                while i < len(args) and not args[i].startswith("-"):
+                    taken.append(args[i])
+                    i += 1
+        if name not in DROP_ON_RESUME:
+            out.extend(taken)
+    return out
+
+
+# ---------------------------------------------------------------- running claude
+
+def parent_pid(pid):
+    try:
+        out = subprocess.run(
+            ["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True, timeout=5,
+        ).stdout.strip()
+        return int(out) if out else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def fired_by_wrapped_claude(wrapper_pid):
+    # Claude Code runs a hook as its child, maybe through one shell. A deeper chain is a
+    # claude started inside the session (from its Bash tool), whose limit is not this session's.
+    pid = os.getppid()
+    for _ in range(2):
+        parent = parent_pid(pid)
+        if parent is None:
+            return False
+        if parent == wrapper_pid:
+            return True
+        pid = parent
+    return False
+
+
+def process_stopped(pid):
+    try:
+        out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+        return out.stdout.strip().startswith("T")
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def exit_code(status):
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return 128 + os.WTERMSIG(status)
+    return 1
+
+
+def restore_tty():
+    if sys.stdin.isatty():
+        subprocess.run(["stty", "sane"], check=False)
+
+
+def run_session(cmd, env, run_path):
+    """Runs Claude Code in the foreground; returns (exit code, whether it stopped at a usage limit)."""
+    with contextlib.suppress(FileNotFoundError):
+        run_path.unlink()
+    proc = subprocess.Popen(cmd, env=env)
+    stop = {"requested": False}
+
+    def forward(signum, _frame):
+        stop["requested"] = True
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(proc.pid, signum)
+
+    # Claude Code reads Ctrl+C itself, so the wrapper must outlive it. A Python handler,
+    # unlike SIG_IGN, is reset in the child.
+    previous = {
+        signal.SIGINT: signal.signal(signal.SIGINT, lambda *_: None),
+        signal.SIGTERM: signal.signal(signal.SIGTERM, forward),
+        signal.SIGHUP: signal.signal(signal.SIGHUP, forward),
+    }
+    seen = termed = killed = None
+    code = 1
+    try:
+        while True:
+            try:
+                pid, status = os.waitpid(proc.pid, os.WNOHANG | os.WUNTRACED)
+            except ChildProcessError:
+                break
+            if pid == proc.pid:
+                if os.WIFSTOPPED(status):
+                    # Claude Code suspends only itself on Ctrl+Z; stopping too hands the terminal back to the shell.
+                    if process_stopped(proc.pid):
+                        os.kill(os.getpid(), signal.SIGSTOP)
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(proc.pid, signal.SIGCONT)
+                    continue
+                code = exit_code(status)
+                break
+            now = time.monotonic()
+            if seen is None and run_path.exists():
+                seen = now
+            if seen is not None and termed is None and now - seen >= kill_delay():
+                termed = now
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(proc.pid, signal.SIGTERM)
+            elif termed is not None and killed is None and now - termed >= TERM_GRACE:
+                killed = now
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(proc.pid, signal.SIGKILL)
+            time.sleep(0.2)
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+        proc.returncode = code
+    if killed:
+        restore_tty()
+    return code, run_path.exists() and not stop["requested"]
+
+
+def rotation(accounts, after):
+    """Accounts after `after`, wrapping around, with `after` last."""
+    i = accounts.index(after) if after in accounts else -1
+    return accounts[i + 1:] + accounts[:i + 1]
+
+
+def fmt_time(epoch):
+    moment = time.localtime(epoch)
+    if time.strftime("%Y%m%d", moment) == time.strftime("%Y%m%d"):
+        return time.strftime("%H:%M", moment)
+    return time.strftime("%a %H:%M", moment)
+
+
+class Session:
+    def __init__(self, claude, accounts):
+        self.claude = claude
+        self.accounts = accounts
+        self.auth = {}
+        self.probes = []
+
+    def logged_in(self, name):
+        if name not in self.auth:
+            self.auth[name] = auth_status(name, self.claude)
+        return bool(self.auth[name].get("loggedIn"))
+
+    def label(self, name):
+        self.logged_in(name)
+        email = self.auth[name].get("email")
+        return f"{name} ({email})" if email else name
+
+    def free_after(self, current):
+        for name in rotation(self.accounts, current):
+            if name != current and limited_until(name) is None and self.logged_in(name):
+                return name
+        return None
+
+    def start_account(self):
+        current = read_current(self.accounts)
+        if limited_until(current) is None:
+            return current
+        found = self.free_after(current)
+        if found:
+            return found
+        usable = [n for n in self.accounts if n == current or self.logged_in(n)]
+        return min(usable, key=lambda n: limited_until(n) or 0)
+
+    def next_account(self, current, session_id):
+        found = self.free_after(current)
+        if found:
+            return found
+        for thread in self.probes:
+            thread.join(timeout=60)
+        found = self.free_after(current)
+        return found or self.wait_for_reset(session_id)
+
+    def wait_for_reset(self, session_id):
+        candidates = [(limited_until(n) or time.time(), n) for n in self.accounts if self.logged_in(n)]
+        if not candidates:
+            say("no account is logged in. Run: ccm login")
+            return None
+        until, name = min(candidates)
+        hint = f"ccm --resume {session_id}"
+        if os.environ.get("CCM_NO_WAIT") == "1":
+            say(f"All accounts are at their usage limit; the first one frees up at {fmt_time(until)} ({name}). "
+                f"Continue later: {hint}")
+            return None
+        say(f"All accounts are at their usage limit. Waiting until {fmt_time(until)} to continue on {name}; "
+            f"Ctrl+C stops waiting.")
+        try:
+            while True:
+                left = until - time.time()
+                if left <= 0:
+                    break
+                time.sleep(min(left, 30))
+        except KeyboardInterrupt:
+            say(f"Stopped. Continue later: {hint}")
+            return None
+        return name
+
+    def mark_limited(self, name, reason):
+        set_mark(name, time.time() + cooldown(), reason, "hook")
+        thread = threading.Thread(target=refine_mark, args=(name, reason, self.claude), daemon=True)
+        thread.start()
+        self.probes.append(thread)
+
+
+def warn_if_not_set_up():
+    try:
+        _, data, _ = load_settings()
+    except CcmError as exc:
+        say(str(exc))
+        return
+    if not has_ccm_hook(data):
+        say("auto-switch is off: the ccm hook is not in settings.json. Run: ccm setup")
+
+
+def cmd_run(args):
+    claude = claude_bin()
+    accounts = list_accounts()
+    if len(accounts) < 2:
+        say("only one account is set up, so there is nothing to switch to. Add accounts: ccm setup 4")
+    warn_if_not_set_up()
+    run_dir().mkdir(parents=True, exist_ok=True)
+    wrapper_pid = os.getpid()
+    run_path = run_file(wrapper_pid)
+    session = Session(claude, accounts)
+    account = session.start_account()
+    session_args = list(args)
+    carried = None
+    quick_fails = 0
+    try:
+        while True:
+            prepare_account(account)
+            carry_trust(account, os.getcwd())
+            write_current(account)
+            env = account_env(account)
+            env["CCM_WRAPPER_PID"] = str(wrapper_pid)
+            env["CCM_ACCOUNT"] = account
+            started = time.monotonic()
+            code, limited = run_session([claude] + session_args, env, run_path)
+            if not limited:
+                return code
+            record = read_json(run_path, {}) or {}
+            with contextlib.suppress(FileNotFoundError):
+                run_path.unlink()
+            session.mark_limited(account, str(record.get("message") or "usage limit"))
+            session_id = record.get("session_id")
+            if not session_id:
+                say(f"account {account} hit its usage limit, but the session id is unknown. Start again: ccm --continue")
+                return code
+            quick_fails = quick_fails + 1 if time.monotonic() - started < 90 else 0
+            if quick_fails > 2 * len(accounts):
+                say(f"every account stops right after start; giving up. Continue later: ccm --resume {session_id}")
+                return code
+            following = session.next_account(account, session_id)
+            if following is None:
+                return code
+            if carried is None:
+                carried = carry_flags(args, option_arity(claude))
+            transcript = record.get("transcript")
+            if transcript and not os.path.exists(transcript):
+                # Claude Code saves no transcript for a session whose only turn failed.
+                session_args = list(carried)
+                say(f"{session.label(account)} hit its usage limit before the session had any saved "
+                    f"messages. Starting a new session on {session.label(following)}; send your request again.")
+            else:
+                session_args = carried + ["--resume", session_id, resume_prompt()]
+                say(f"{session.label(account)} hit its usage limit. Continuing on {session.label(following)}.")
+            account = following
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            run_path.unlink()
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_hook(_argv):
+    """StopFailure hook: tells the wrapper that its Claude Code stopped at a usage limit."""
+    wrapper = os.environ.get("CCM_WRAPPER_PID")
+    account = os.environ.get("CCM_ACCOUNT")
+    if not wrapper or not account or not wrapper.isdigit():
+        return 0
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        return 0
+    if not isinstance(payload, dict) or payload.get("error") != "rate_limit":
+        return 0
+    if not fired_by_wrapped_claude(int(wrapper)):
+        return 0
+    record = {
+        "account": account,
+        "session_id": payload.get("session_id"),
+        "transcript": payload.get("transcript_path"),
+        "cwd": payload.get("cwd"),
+        "message": str(payload.get("last_assistant_message") or "")[:300],
+        "time": time.time(),
+    }
+    path = run_file(wrapper)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return 0
+    with os.fdopen(fd, "w") as f:
+        json.dump(record, f)
+    return 0
+
+
+def install_self():
+    src = Path(__file__).resolve()
+    dst = bin_dir() / "ccm"
+    if os.path.realpath(dst) != str(src):
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(".ccm.tmp")
+        shutil.copyfile(str(src), str(tmp))
+        os.chmod(tmp, 0o755)
+        os.replace(str(tmp), str(dst))
+    path_dirs = [os.path.realpath(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    if os.path.realpath(bin_dir()) not in path_dirs:
+        say(f"{bin_dir()} is not on PATH. Add this line to ~/.zshrc or ~/.bashrc: "
+            f'export PATH="{bin_dir()}:$PATH"')
+    return dst
+
+
+def cmd_setup(argv):
+    total = None
+    if argv:
+        if not argv[0].isdigit() or not 1 <= int(argv[0]) <= 20:
+            die("usage: ccm setup [N]   (N = total number of accounts, main included, 1-20)")
+        total = int(argv[0])
+    claude_bin()
+    installed = install_self()
+
+    real, data, old_text = load_settings()
+    if "hooks" in data and not isinstance(data["hooks"], dict):
+        die(f"{settings_path()}: \"hooks\" must be an object")
+    strip_ccm_hooks(data)
+    data.setdefault("hooks", {}).setdefault("StopFailure", []).append({
+        "matcher": "rate_limit",
+        "hooks": [{"type": "command", "command": hook_command(installed), "timeout": 10}],
+    })
+    # With auto-continue on, Claude Code waits for the reset and the session never stops at the limit.
+    data["autoContinueAtUsageLimit"] = False
+    changed = save_settings(real, data, old_text)
+
+    existing = list_accounts()[1:]
+    wanted = [str(i) for i in range(2, total + 1)] if total else (existing or ["2"])
+    created = [name for name in wanted if name not in existing]
+    conflicts = {}
+    for name in sorted(set(existing) | set(wanted), key=natural_key):
+        found = prepare_account(name)
+        if found:
+            conflicts[name] = found
+
+    accounts = list_accounts()
+    print(f"ccm {VERSION} installed: {installed}")
+    print(f"settings.json: {'hook added, auto-continue at usage limit turned off' if changed else 'already set'}")
+    print(f"accounts: {', '.join(accounts)}" + (f"  (new: {', '.join(created)})" if created else ""))
+    for name, items in conflicts.items():
+        print(f"  warning: account {name} keeps its own {', '.join(items)} (not shared with main)")
+    print()
+    print("Next:")
+    print("  1. ccm login      - sign each new account in; use a different Claude account for each one")
+    print("  2. ccm status     - check that every account shows its own email")
+    print("  3. ccm            - start Claude Code as usual, with the same arguments as claude")
+    return 0
+
+
+def cmd_login(argv):
+    claude = claude_bin()
+    accounts = list_accounts()
+    if argv and not argv[0].startswith("-"):
+        names = [require_account(argv[0])]
+        extra = argv[1:]
+    else:
+        extra = argv
+        names = [n for n in accounts if not auth_status(n, claude).get("loggedIn")]
+        if not names:
+            say("every account is already logged in")
+            return cmd_status([])
+    for name in names:
+        prepare_account(name)
+        say(f"Account {name}: sign in with the Claude account meant for it. If the browser is already "
+            "signed in as another account, open the printed link in a private window.")
+        code = subprocess.call([claude, "auth", "login"] + extra, env=account_env(name))
+        if code != 0:
+            say(f"login for {name} failed (exit {code})")
+            return code
+    warn_duplicates({n: auth_status(n, claude) for n in accounts})
+    return 0
+
+
+def warn_duplicates(statuses):
+    seen = {}
+    for name, status in statuses.items():
+        email = status.get("email") if status.get("loggedIn") else None
+        if email:
+            seen.setdefault(email, []).append(name)
+    for email, names in seen.items():
+        if len(names) > 1:
+            say(f"accounts {', '.join(names)} are all signed in as {email}; switching between them gains nothing. "
+                f"Sign one in again: ccm login {names[-1]}")
+
+
+def _parallel(names, func):
+    results = {}
+
+    def worker(name):
+        results[name] = func(name)
+
+    threads = [threading.Thread(target=worker, args=(n,), daemon=True) for n in names]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=90)
+    return results
+
+
+def cmd_status(argv):
+    with_quota = "--quota" in argv
+    claude = claude_bin()
+    accounts = list_accounts()
+    current = read_current(accounts)
+    statuses = _parallel(accounts, lambda n: auth_status(n, claude))
+    quotas = {}
+    if with_quota:
+        quotas = _parallel([n for n in accounts if (statuses.get(n) or {}).get("loggedIn")],
+                           lambda n: probe(n, claude))
+    rows = [("", "ACCOUNT", "SIGNED IN AS", "LIMIT") + (("QUOTA",) if with_quota else ())]
+    overage = []
+    for name in accounts:
+        status = statuses.get(name) or {}
+        if status.get("loggedIn"):
+            who = f"{status.get('email') or '?'} ({status.get('subscriptionType') or '?'})"
+        else:
+            who = "not logged in"
+        until = limited_until(name)
+        limit = f"reached, free at {fmt_time(until)}" if until else "-"
+        row = ("*" if name == current else "", name, who, limit)
+        if with_quota:
+            info = quotas.get(name)
+            row += (quota_text(info),)
+            if info and info.get("overageStatus") in ("allowed", "allowed_warning"):
+                overage.append(name)
+        rows.append(row)
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    for row in rows:
+        print("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip())
+    print("\n* = the account the next `ccm` starts on")
+    warn_duplicates(statuses)
+    for name in accounts[1:]:
+        items = link_shared(name, create=False)
+        if items:
+            say(f"account {name}: not shared with main yet: {', '.join(items)} (fixed on its next start)")
+    try:
+        _, data, _ = load_settings()
+        if not has_ccm_hook(data):
+            say("the ccm hook is not in settings.json, so nothing switches. Run: ccm setup")
+        elif data.get("autoContinueAtUsageLimit", True):
+            say("auto-continue at usage limit is on, so Claude Code waits instead of switching. Run: ccm setup")
+    except CcmError as exc:
+        say(str(exc))
+    if overage:
+        say(f"extra usage is allowed for {', '.join(overage)}: at the seat limit Claude Code may go on "
+            "as paid extra usage instead of stopping, and then there is nothing to switch.")
+    return 0
+
+
+def quota_text(info):
+    if not info:
+        return "unknown"
+    windows = info.get("unifiedWindows") if isinstance(info.get("unifiedWindows"), dict) else {}
+    parts = []
+    for key, short in (("five_hour", "5h"), ("seven_day", "7d")):
+        window = windows.get(key)
+        if isinstance(window, dict) and window.get("utilization") is not None:
+            text = f"{short} {round(float(window['utilization']) * 100)}%"
+            reset = _epoch(window.get("resetsAt"))
+            if reset:
+                text += f" (resets {fmt_time(reset)})"
+            parts.append(text)
+    return ", ".join(parts) or str(info.get("status") or "unknown")
+
+
+def cmd_use(argv):
+    if len(argv) != 1:
+        die("usage: ccm use NAME")
+    write_current(require_account(argv[0]))
+    say(f"the next ccm starts on {argv[0]}")
+    return 0
+
+
+def cmd_as(argv):
+    if not argv:
+        die("usage: ccm as NAME [claude arguments]")
+    name = require_account(argv[0])
+    claude = claude_bin()
+    prepare_account(name)
+    os.execvpe(claude, [claude] + argv[1:], account_env(name))
+    return 0
+
+
+def cmd_add(argv):
+    if len(argv) != 1 or not NAME_RE.match(argv[0]) or argv[0] == MAIN:
+        die("usage: ccm add NAME   (letters, digits, '.', '_', '-'; not 'main')")
+    name = argv[0]
+    if name in list_accounts():
+        die(f"account {name} already exists")
+    prepare_account(name)
+    say(f"account {name} added. Sign it in: ccm login {name}")
+    return 0
+
+
+def cmd_remove(argv):
+    names = [a for a in argv if a != "--yes"]
+    if len(names) != 1:
+        die("usage: ccm remove NAME [--yes]")
+    name = require_account(names[0])
+    if name == MAIN:
+        die("the main account is your usual Claude Code login; ccm does not remove it")
+    if "--yes" not in argv:
+        if not sys.stdin.isatty():
+            die("add --yes to remove without a question")
+        answer = input(f"Sign out account {name} and delete {account_dir(name)}? [y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            return 1
+    claude = claude_bin()
+    subprocess.call([claude, "auth", "logout"], env=account_env(name),
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    remove_account_dir(account_dir(name))
+    with contextlib.suppress(FileNotFoundError):
+        mark_path(name).unlink()
+    write_current(read_current(list_accounts()))
+    say(f"account {name} removed")
+    return 0
+
+
+def cmd_sync(_argv):
+    for name in list_accounts()[1:]:
+        conflicts = link_shared(name)
+        sync_config(name)
+        note = f"; keeps its own {', '.join(conflicts)}" if conflicts else ""
+        print(f"{name}: MCP servers and project settings copied from main{note}")
+    say("a Claude Code session already open on an account may overwrite this; restart it.")
+    return 0
+
+
+def cmd_uninstall(_argv):
+    real, data, old_text = load_settings()
+    strip_ccm_hooks(data)
+    if save_settings(real, data, old_text):
+        print(f"removed the ccm hook from {settings_path()}")
+    installed = bin_dir() / "ccm"
+    if installed.is_file() and not installed.is_symlink() and "ccm - Claude Code on several" in installed.read_text():
+        installed.unlink()
+        print(f"removed {installed}")
+    print(f"kept: accounts and their logins in {accounts_dir()} (delete one with: ccm remove NAME),")
+    print("      autoContinueAtUsageLimit=false in settings.json (turn back on in /config)")
+    return 0
+
+
+HELP = f"""ccm {VERSION} - Claude Code on several subscription accounts
+
+  ccm [claude arguments]      start Claude Code; at a usage limit the session goes on on the next account
+  ccm setup [N]               install ccm, add its hook, make accounts up to N in total (main included)
+  ccm login [NAME]            sign in the accounts that are not signed in yet, or NAME
+  ccm status [--quota]        accounts, who is signed in, which hit a limit; --quota also asks each
+                              account for its 5h/7d usage (one tiny Haiku request per account)
+  ccm use NAME                start the next session on NAME
+  ccm as NAME [args]          run claude on NAME only, without switching (e.g. ccm as 2 auth logout)
+  ccm add NAME / remove NAME  add an account with a custom name / sign it out and delete it
+  ccm sync                    copy MCP servers and project settings from main to the other accounts
+  ccm uninstall               remove the hook and the installed ccm; accounts stay
+
+Settings, plugins, memory and session history are shared by all accounts; each account keeps
+its own login. Environment: CCM_HOME, CCM_BIN_DIR, CCM_RESUME_PROMPT, CCM_NO_WAIT=1,
+CCM_COOLDOWN_MIN, CCM_SHARE_EXTRA, CCM_CLAUDE_BIN.
+"""
+
+
+def cmd_help(_argv):
+    print(HELP, end="")
+    return 0
+
+
+def cmd_version(_argv):
+    print(VERSION)
+    return 0
+
+
+COMMANDS = {
+    "setup": cmd_setup, "login": cmd_login, "status": cmd_status, "use": cmd_use, "as": cmd_as,
+    "add": cmd_add, "remove": cmd_remove, "sync": cmd_sync, "uninstall": cmd_uninstall,
+    "hook": cmd_hook, "help": cmd_help, "version": cmd_version,
+}
+
+
+def main(argv):
+    if argv[:1] in (["-h"], ["--help"]) and len(argv) == 1:
+        return cmd_help(argv)
+    try:
+        if argv and argv[0] in COMMANDS:
+            return COMMANDS[argv[0]](argv[1:])
+        return cmd_run(argv)
+    except CcmError as exc:
+        say(str(exc))
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
