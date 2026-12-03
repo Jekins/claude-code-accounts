@@ -187,6 +187,9 @@ class SetupTest(SandboxTest):
         self.assertIn(json.dumps(str(self.box.bin / "ccm")), module)
         self.assertIn("'status', '--quota', '--here', '--json'", module)
         self.assertIn("closeOnEscape: true", module)
+        # Full blocks on the 5h and 7d rows merge into one rectangle; line glyphs keep the bars apart.
+        self.assertIn("━", module)
+        self.assertNotIn("█", module)
         manifest = json.loads((root / ".claude-plugin" / "plugin.json").read_text())
         self.assertEqual((manifest["name"], manifest["types"]), ("ccm", "./types/index.d.ts"))
         self.assertIn("ccm: { view: Shaped<CcmView> }", (root / "types" / "index.d.ts").read_text())

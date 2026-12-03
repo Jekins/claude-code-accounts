@@ -42,7 +42,7 @@ To connect more accounts, run the install command again. The wizard skips accoun
 
 ## Usage of every account inside Claude Code
 
-Type `/ccm` in any Claude Code session, even while Claude is working: like `/usage`, it does not wait for the turn to end. A panel opens over the prompt, checks every account in a few seconds and shows each one's sign-in and 5h/7d usage, with `← this session` next to the account the session runs on. Esc closes it. Nothing of it goes into the conversation.
+Type `/ccm` in any Claude Code session, even while Claude is working: like `/usage`, it does not wait for the turn to end. A panel opens over the prompt, checks every account in a few seconds and shows each one's sign-in and 5h/7d usage, with `← this session` next to the account the session runs on. Esc closes it. Nothing of it goes into the conversation. In the fullscreen layout the panel docks beside the conversation, as wide as its content; `ctrl+x ←` and `ctrl+x →` widen and narrow it, and Claude Code then keeps that width for every plugin panel.
 
 `/ccm` is a small Claude Code plugin that `ccm` writes to `~/.claude/skills/ccm`. Claude Code loads it by itself, in every account. Restart Claude Code windows that were open during setup.
 

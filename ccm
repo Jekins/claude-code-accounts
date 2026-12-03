@@ -26,7 +26,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 MAIN = "main"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 TOKEN_RE = re.compile(r"^sk-ant-oat01-[A-Za-z0-9_-]{20,}$")
@@ -2392,6 +2392,7 @@ const PANE = 'ccm'
 // The tag changes with the report's shape, so a newer plugin never draws an older report.
 const view = atom({ plugin: 'ccm', key: 'view' } as const, { phase: 'idle' } as CcmView, { shape: 'view-1' })
 const TONE = { ok: 'success', warn: 'warning', err: 'error', dim: 'inactive' } as const
+const HERE = '   ← this session'
 
 async function childEnv($: EngineInterface, isColorless: boolean) {
   const env: Record<string, string> = isColorless ? {} : { CCM_COLOR: '1' }
@@ -2407,12 +2408,41 @@ function paneRows(report?: CcmReport) {
   return 7 + 3 * report.accounts.length + report.warnings.length + (report.update ? 1 : 0)
 }
 
-function openPane($: EngineInterface, rows: number) {
-  // columns: as wide as a dock beside a fullscreen transcript may be, so the table keeps its columns.
-  return $.ui.open({ id: PANE, title: 'ccm accounts', focus: true, closeOnEscape: true, holdToasts: true, rows, columns: 72 })
+const subtitle = (report: CcmReport) => `${report.version} · switches at ${Math.round(report.switchAt * 100)}% of 5h or 7d`
+const nextLine = (report: CcmReport) => `▸ the next ccm starts on ${report.next}`
+const daemonLine = (report: CcmReport) =>
+  report.daemon ? `background tasks run on ${report.daemon}` : 'no background tasks running'
+const updateLine = (version: string) => `↑ ccm ${version} is available: ccm update`
+
+// The dock beside a fullscreen transcript opens as wide as the longest line of the one-column layout.
+function paneColumns(report?: CcmReport) {
+  if (!report) return 40
+  const widths = [
+    subtitle(report).length,
+    nextLine(report).length,
+    daemonLine(report).length,
+    ...report.warnings.map(warning => warning.length + 2),
+    report.update ? updateLine(report.update).length : 0,
+    ...report.accounts.flatMap(account => [
+      2 + account.name.length + 3 + account.badge.length + (account.here ? HERE.length : 0),
+      2 + (account.email ?? '—').length,
+      2 + 20,
+      2 + (account.age ?? '').length,
+      ...account.notes.map(note => 2 + note.length),
+    ]),
+  ]
+  // A spare pair of cells, so a glyph a terminal draws wider does not wrap a line.
+  return Math.min(60, Math.max(30, ...widths) + 2)
 }
 
-async function check($: EngineInterface, env: Record<string, string>, rows: number) {
+type Size = { rows: number; columns: number }
+const sizeOf = (report?: CcmReport): Size => ({ rows: paneRows(report), columns: paneColumns(report) })
+
+function openPane($: EngineInterface, size: Size) {
+  return $.ui.open({ id: PANE, title: 'ccm accounts', focus: true, closeOnEscape: true, holdToasts: true, ...size })
+}
+
+async function check($: EngineInterface, env: Record<string, string>, size: Size) {
   let next: CcmView
   try {
     const { exitCode, stdout, stderr } = await $.process.run([CCM, 'status', '--quota', '--here', '--json'], {
@@ -2427,7 +2457,8 @@ async function check($: EngineInterface, env: Record<string, string>, rows: numb
   }
   await update($, view, old => (next.phase === 'failed' ? { ...next, report: old.report } : next))
   const isOpen = (await $.ui.panes()).some(pane => pane.id === PANE)
-  if (isOpen && next.report && paneRows(next.report) !== rows) await openPane($, paneRows(next.report))
+  const fits = next.report && sizeOf(next.report)
+  if (isOpen && fits && (fits.rows !== size.rows || fits.columns !== size.columns)) await openPane($, fits)
 }
 
 async function textStatus($: EngineInterface, env: Record<string, string>) {
@@ -2461,14 +2492,14 @@ export const register: Register = on => {
   on('command.run', { command: 'ccm' }, async ($, e) => {
     const env = await childEnv($, e.presentation.isColorless === true)
     const last = await read($, view)
-    const rows = paneRows(last.report)
-    const opened = await openPane($, rows)
+    const size = sizeOf(last.report)
+    const opened = await openPane($, size)
     if (!opened.isPlaced) {
       await $.ui.close({ id: PANE })
       return textStatus($, env)
     }
     await update($, view, (old): CcmView => ({ phase: 'checking', report: old.report }))
-    void check($, env, rows)
+    void check($, env, size)
     return {}
   })
 
@@ -2493,7 +2524,7 @@ export const register: Register = on => {
     const emailWidth = Math.max(...accounts.map(account => (account.email ?? '—').length))
     const badgeWidth = Math.max(...accounts.map(account => account.badge.length))
     const indent = 2 + nameWidth + 3
-    const hereWidth = accounts.some(account => account.here) ? 17 : 0
+    const hereWidth = accounts.some(account => account.here) ? HERE.length : 0
     // A narrow dock gets one column per account instead of a row each.
     const isWide = e.props.bodyColumns >= Math.max(indent + emailWidth + 3 + badgeWidth + hereWidth, indent + 50)
     // One row of plain Texts: a fragment would stack its children in a column.
@@ -2503,9 +2534,9 @@ export const register: Register = on => {
       return (
         <Box flexDirection="row" width={25}>
           <Text>{`${window.label} `}</Text>
-          {full > 0 && <Text color={TONE[window.level]}>{'█'.repeat(full)}</Text>}
-          {full < 10 && <Text dimColor>{'░'.repeat(10 - full)}</Text>}
-          <Text dimColor={share === null}>{(share === null ? '–' : `${Math.round(share * 100)}%`).padStart(7)}</Text>
+          {full > 0 && <Text color={TONE[window.level]}>{'━'.repeat(full)}</Text>}
+          {full < 10 && <Text dimColor>{'━'.repeat(10 - full)}</Text>}
+          <Text dimColor={share === null}>{(share === null ? '–' : `${Math.round(share * 100)}%`).padStart(5)}</Text>
         </Box>
       )
     }
@@ -2527,7 +2558,7 @@ export const register: Register = on => {
               </Box>
             )}
             <Text color={TONE[account.tone]}>{account.badge}</Text>
-            {account.here && <Text color="claude">{'   ← this session'}</Text>}
+            {account.here && <Text color="claude">{HERE}</Text>}
           </Box>
           {!isWide && (
             <Box marginLeft={2}>
@@ -2551,16 +2582,16 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column">
         <Text bold>ccm accounts</Text>
-        <Text dimColor>{`${report.version} · switches at ${Math.round(report.switchAt * 100)}% of the 5h or 7d window`}</Text>
+        <Text dimColor>{subtitle(report)}</Text>
         <Box flexDirection="column" marginTop={1}>
           {accounts.map(block)}
         </Box>
-        <Text dimColor>{`▸ the next ccm starts on ${report.next}`}</Text>
-        <Text dimColor>{report.daemon ? `background tasks run on ${report.daemon}` : 'no background tasks running'}</Text>
+        <Text dimColor>{nextLine(report)}</Text>
+        <Text dimColor>{daemonLine(report)}</Text>
         {report.warnings.map(warning => (
           <Text color="warning">{`! ${warning}`}</Text>
         ))}
-        {report.update && <Text color="claude">{`↑ ccm ${report.update} is available: ccm update`}</Text>}
+        {report.update && <Text color="claude">{updateLine(report.update)}</Text>}
         <Box marginTop={1}>{status}</Box>
       </Box>
     )
