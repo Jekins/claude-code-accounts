@@ -26,7 +26,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 MAIN = "main"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 TOKEN_RE = re.compile(r"^sk-ant-oat01-[A-Za-z0-9_-]{20,}$")
@@ -1305,17 +1305,24 @@ def cmd_rotate(_argv):
                 return code
 
 
-def ensure_on_path(directory):
-    """Adds `directory` to PATH in the shell's startup file; returns that file, or None when PATH has it."""
-    if os.path.realpath(directory) in [os.path.realpath(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p]:
-        return None
+def shell_rc():
     shell = os.path.basename(os.environ.get("SHELL", ""))
     if shell == "zsh":
-        rc = Path.home() / ".zshrc"
-    elif shell == "bash":
-        rc = Path.home() / (".bash_profile" if sys.platform == "darwin" else ".bashrc")
-    else:
-        rc = Path.home() / ".profile"
+        return Path.home() / ".zshrc"
+    if shell == "bash":
+        return Path.home() / (".bash_profile" if sys.platform == "darwin" else ".bashrc")
+    return Path.home() / ".profile"
+
+
+def on_path(directory):
+    return os.path.realpath(directory) in [os.path.realpath(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+
+
+def ensure_on_path(directory):
+    """Adds `directory` to PATH in the shell's startup file; returns that file, or None when PATH has it."""
+    if on_path(directory):
+        return None
+    rc = shell_rc()
     line = f'export PATH="{directory}:$PATH"{PATH_MARK}'
     text = rc.read_text() if rc.exists() else ""
     if line not in text:
@@ -1341,16 +1348,71 @@ def guided():
     return sys.stdin.isatty() or os.environ.get("CCM_WIZARD") == "1"
 
 
-def ask(prompt, default=""):
+# ---------------------------------------------------------------- wizard screen
+
+STYLES = {"accent": "38;5;173", "ok": "32", "warn": "33", "err": "31", "dim": "2", "bold": "1"}
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+
+def live():
+    """A person at a terminal: the spinner, the alternate screen and erasing answered prompts are on."""
+    return sys.stdout.isatty() and sys.stdin.isatty() and os.environ.get("TERM") != "dumb"
+
+
+def paint(text, *styles):
+    if not styles or not sys.stdout.isatty() or os.environ.get("TERM") == "dumb" or "NO_COLOR" in os.environ:
+        return text
+    return "".join(f"\x1b[{STYLES[s]}m" for s in styles) + text + "\x1b[0m"
+
+
+def tilde(path):
+    path, home = str(path), str(Path.home())
+    return "~" + path[len(home):] if path == home or path.startswith(home + os.sep) else path
+
+
+def line(text, indent=2, icon=""):
+    print(" " * indent + (icon + " " if icon else "") + text, flush=True)
+
+
+def done(text, indent=2):
+    line(text, indent, paint("✓", "ok"))
+
+
+def fail(text, indent=2):
+    line(text, indent, paint("✗", "err"))
+
+
+def hint(text, indent=2):
+    line(paint(text, "dim"), indent)
+
+
+def _readline(prompt):
     print(prompt, end="", flush=True)
-    line = sys.stdin.readline()
-    if not line:
+    reply = sys.stdin.readline()
+    if not reply:
         print()
-    return line.strip() or default
+        return None
+    return reply.rstrip("\n")
 
 
-def yes(prompt):
-    return ask(f"{prompt} [Д/н] ", "д").lower() in ("д", "да", "y", "yes")
+def ask(prompt, default=""):
+    return (_readline(prompt) or "").strip() or default
+
+
+def yes(prompt, indent=2):
+    reply = _readline(" " * indent + f"{paint('?', 'accent')} {prompt} {paint('[Д/н]', 'dim')} ")
+    if reply is None:
+        return False
+    return (reply.strip().lower() or "д") in ("д", "да", "y", "yes")
+
+
+def pause(action, indent=2, after_gap=False):
+    """Waits for Enter, then takes the answered prompt off the screen; `after_gap` also gives back
+    the blank line above it, for a caller whose next output opens with its own blank line."""
+    reply = _readline(" " * indent + paint("↵ Enter", "accent", "bold") + paint(f" — {action}", "dim") + " ")
+    if reply is not None and live():
+        sys.stdout.write("\x1b[1A\x1b[2K" + ("\x1b[1A" if after_gap else ""))
+        sys.stdout.flush()
 
 
 def read_secret(prompt):
@@ -1358,6 +1420,39 @@ def read_secret(prompt):
         return getpass.getpass(prompt).strip()
     print(prompt, end="", flush=True)
     return sys.stdin.readline().strip()
+
+
+@contextlib.contextmanager
+def spinner(text, indent=2):
+    if not live():
+        yield
+        return
+    stop = threading.Event()
+    started = time.monotonic()
+
+    def spin():
+        frame = 0
+        while not stop.is_set():
+            sys.stdout.write(f"\r\x1b[2K{' ' * indent}{paint(SPINNER[frame % len(SPINNER)], 'accent')} {paint(text, 'dim')}")
+            sys.stdout.flush()
+            frame += 1
+            stop.wait(0.08)
+
+    sys.stdout.write("\x1b[?25l")
+    thread = threading.Thread(target=spin, daemon=True)
+    thread.start()
+    finished = False
+    try:
+        yield
+        finished = True
+    finally:
+        if finished:
+            # A check that returns at once would only flicker.
+            time.sleep(max(0.0, 0.4 - (time.monotonic() - started)))
+        stop.set()
+        thread.join()
+        sys.stdout.write("\r\x1b[2K\x1b[?25h")
+        sys.stdout.flush()
 
 
 def run_in_pty(argv, env):
@@ -1407,6 +1502,31 @@ def run_in_pty(argv, env):
     return exit_code(status), output.decode(errors="replace")
 
 
+def claude_screen(argv, env, title):
+    """Runs one of Claude Code's own screens (sign-in, token) on the terminal's alternate screen: the wizard
+    stays readable, and the token it prints does not stay in the terminal's scrollback."""
+    alternate = live()
+    if alternate:
+        sys.stdout.write("\x1b[?1049h\x1b[H\x1b[2J\n  " + paint("ccm", "accent", "bold")
+                         + paint(f" · {title} · это окно Claude Code закроется само", "dim") + "\n\n")
+        sys.stdout.flush()
+    try:
+        return run_in_pty(argv, env)
+    finally:
+        if alternate:
+            sys.stdout.write("\x1b[?1049l")
+            sys.stdout.flush()
+
+
+def show_tail(output, indent=2, lines=5):
+    """The last lines of a Claude Code screen that failed; on the alternate screen they are gone."""
+    if not live():
+        return
+    text = ANSI_RE.sub("", output).replace("\r", "\n")
+    for row in [r.strip() for r in text.splitlines() if r.strip()][-lines:]:
+        hint("│ " + re.sub(r"sk-ant-[A-Za-z0-9_-]+", "sk-ant-…", row), indent)
+
+
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
 
 
@@ -1419,27 +1539,39 @@ def find_token(output):
     return found[-1] if found else None
 
 
-def obtain_token(name, claude):
+def obtain_token(name, claude, email=None, confirm=True, indent=4):
     """Background sessions run on the daemon's login, and ccm can hand the daemon only a long-lived
     token: `claude setup-token` makes one for the account signed in to the browser."""
-    print(f"  Токен для фоновых задач: браузер откроется ещё раз, снова войдите как аккаунт {name}.")
-    _, output = run_in_pty([claude, "setup-token"], account_env(name))
-    token = find_token(output)
-    if token and probe(name, claude, token=token) is not None:
-        save_token(name, token)
-        print(f"  ✓ Токен сохранён")
-        return True
-    token = read_secret("  Не вышло забрать токен автоматически. Скопируйте из окна выше строку sk-ant-oat01-… "
-                        "и вставьте сюда (её не будет видно; Enter — пропустить): ")
-    if not token:
-        print(f"  Пропущено: фоновые задачи не будут переезжать на {name}. Позже: ccm token {name}")
-        return False
-    if not TOKEN_RE.match(token):
-        print(f"  Это не токен (он начинается с sk-ant-oat01-). Повторить: ccm token {name}")
-        return False
-    save_token(name, token)
-    print(f"  ✓ Токен сохранён")
-    return True
+    if confirm:
+        line(f"Теперь токен для фоновых задач: браузер откроется ещё раз, снова войдите как "
+             f"{paint(email or 'аккаунт ' + name, 'bold')}.", indent)
+    while True:
+        if confirm:
+            pause("открыть браузер", indent)
+        _, output = claude_screen([claude, "setup-token"], account_env(name), f"токен для аккаунта {name}")
+        token = find_token(output)
+        if token:
+            with spinner("Проверяю токен…", indent):
+                valid = probe(name, claude, token=token) is not None
+            if valid:
+                save_token(name, token)
+                done("Токен сохранён", indent)
+                return True
+            fail("Токен не прошёл проверку.", indent)
+        else:
+            fail("Claude Code не показал токен.", indent)
+            show_tail(output, indent)
+            pasted = read_secret(" " * indent + "Если у вас есть токен sk-ant-oat01-…, вставьте его "
+                                 "(его не будет видно); Enter — пропустить: ")
+            if pasted and TOKEN_RE.match(pasted):
+                save_token(name, pasted)
+                done("Токен сохранён", indent)
+                return True
+            if pasted:
+                fail("Это не токен: он начинается с sk-ant-oat01-.", indent)
+        if not yes("Попробовать ещё раз?", indent):
+            hint(f"Пропущено: фоновые задачи не будут переезжать на {name}. Позже: ccm token {name}", indent)
+            return False
 
 
 def other_emails(name, claude):
@@ -1454,43 +1586,97 @@ def other_emails(name, claude):
 
 def connect_account(name, claude, position, total, force_login=False, extra=()):
     """Signs one account in and makes its token, asking again when the browser picked an account already in use."""
-    status = auth_status(name, claude)
-    taken = other_emails(name, claude)
-    print(f"\nАккаунт {position} из {total} (имя в ccm: {name})")
+    print()
+    line(paint(f"Аккаунт {position} из {total}", "bold") + paint(f"  · имя в ccm: {name}", "dim"))
+    with spinner("Проверяю аккаунт…", 4):
+        status = auth_status(name, claude)
+        taken = other_emails(name, claude)
+    main_email = next((email for email, other in taken.items() if other == MAIN), None)
+    explained = False
     while force_login or not status.get("loggedIn") or status.get("email") in taken:
         force_login = False
         if status.get("loggedIn"):
             subprocess.call([claude, "auth", "logout"], env=account_env(name),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         prepare_account(name)
-        ask("  Нажмите Enter — откроется браузер. Войдите в ДРУГОЙ ваш аккаунт Claude, не в основной.\n"
-            "  Если браузер сам заходит под основным, откройте ссылку из терминала в приватном окне. ")
-        code = subprocess.call([claude, "auth", "login"] + list(extra), env=account_env(name))
-        status = auth_status(name, claude)
+        if not explained:
+            line(f"Откроется браузер: войдите в {paint('другой', 'bold')} ваш аккаунт Claude, "
+                 f"не в {main_email or 'основной'}.", 4)
+            hint("Если браузер сам входит не туда, откройте ссылку из окна Claude Code в приватном окне браузера.", 4)
+            explained = True
+        pause("открыть браузер", 4)
+        code, output = claude_screen([claude, "auth", "login"] + list(extra), account_env(name),
+                                     f"вход в аккаунт {name}")
+        with spinner("Проверяю вход…", 4):
+            status = auth_status(name, claude)
         if code != 0 or not status.get("loggedIn"):
-            print("  Вход не удался.")
-            if yes("  Попробовать ещё раз?"):
+            fail("Вход не удался.", 4)
+            show_tail(output, 4)
+            if yes("Попробовать ещё раз?", 4):
                 continue
             return False
         email = status.get("email")
         if email in taken:
-            print(f"  Это {email} — он уже подключён как аккаунт {taken[email]}. Нужен другой аккаунт.")
-            if yes("  Войти заново?"):
+            fail(f"Это {email} — он уже подключён как аккаунт {taken[email]}. Нужен другой аккаунт.", 4)
+            if yes("Войти заново?", 4):
                 continue
             return False
-    print(f"  ✓ Вход: {status.get('email') or '?'}")
-    if not read_token(name):
-        obtain_token(name, claude)
+    done(f"Вход: {status.get('email') or '?'}", 4)
+    if read_token(name):
+        done("Токен уже есть", 4)
     else:
-        print("  ✓ Токен уже есть")
+        obtain_token(name, claude, status.get("email"))
     return True
 
 
-USAGE = """Как пользоваться:
-  ccm             запускайте вместо claude. Кончается лимит — работа сама продолжится на другом аккаунте.
-  claude --bg …   фоновые задачи запускайте как обычно: они переедут на другой аккаунт сами.
-  ccm status      какие аккаунты подключены и сколько у них осталось.
-"""
+STEPS = (("Проверка", "Claude Code и основной аккаунт"),
+         ("Установка", "команда ccm и настройки Claude Code"),
+         ("Аккаунты", "вход в остальные аккаунты, пара минут на каждый"))
+
+
+def stepper(current):
+    marks = []
+    for index, (title, _) in enumerate(STEPS):
+        if index < current:
+            marks.append(paint(f"✓ {title}", "ok"))
+        elif index == current:
+            marks.append(paint(f"● {title}", "accent", "bold"))
+        else:
+            marks.append(paint(f"○ {title}", "dim"))
+    print()
+    line(paint(" ─── ", "dim").join(marks))
+    if current < len(STEPS):
+        title, about = STEPS[current]
+        print()
+        line(paint(f"Шаг {current + 1} из {len(STEPS)} · ", "dim") + paint(title, "bold") + paint(f" — {about}", "dim"))
+
+
+def claude_version(claude):
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        out = subprocess.run([claude, "--version"], capture_output=True, text=True, timeout=30,
+                             env=clean_env()).stdout
+        found = re.search(r"\d+\.\d+\.\d+", out or "")
+        return found.group(0) if found else None
+    return None
+
+
+def install_hooks():
+    installed = install_self()
+    real, data, old_text = load_settings()
+    if "hooks" in data and not isinstance(data["hooks"], dict):
+        die(f"{settings_path()}: \"hooks\" должен быть объектом")
+    strip_ccm_hooks(data)
+    add_ccm_hooks(data, hook_command(installed))
+    # With auto-continue on, Claude Code waits for the reset and the session never stops at the limit.
+    data["autoContinueAtUsageLimit"] = False
+    return installed, save_settings(real, data, old_text)
+
+
+def prepare_accounts(names):
+    for name in sorted(names, key=natural_key):
+        found = prepare_account(name)
+        if found:
+            say(f"аккаунт {name} оставил себе свои {', '.join(found)} (не общие с основным)")
 
 
 def cmd_setup(argv):
@@ -1500,81 +1686,127 @@ def cmd_setup(argv):
             die("использование: ccm setup [N]   (N — сколько всего аккаунтов вместе с основным, 1–20)")
         total = int(argv[0])
     claude = claude_bin()
-    walk = guided()
-    if walk:
-        print(f"ccm {VERSION}: Claude Code на нескольких аккаунтах. Установка займёт пару минут на аккаунт.\n")
-        print("Шаг 1 из 3. Основной аккаунт")
-        if not auth_status(MAIN, claude).get("loggedIn"):
-            ask("  Claude Code ещё не вошёл в аккаунт. Нажмите Enter — откроется браузер, войдите в основной аккаунт. ")
-            subprocess.call([claude, "auth", "login"], env=account_env(MAIN))
-        status = auth_status(MAIN, claude)
-        if not status.get("loggedIn"):
-            die("основной аккаунт не вошёл. Запустите установку ещё раз")
-        print(f"  ✓ {status.get('email') or 'вход выполнен'}")
+    if not guided():
+        return quiet_setup(total)
+    try:
+        return wizard(claude, total)
+    except KeyboardInterrupt:
+        print("\n")
+        line("Установка прервана. Запустите ту же команду ещё раз: готовые шаги мастер пропустит.", 2,
+             paint("!", "warn"))
+        return 130
 
-    installed = install_self()
-    real, data, old_text = load_settings()
-    if "hooks" in data and not isinstance(data["hooks"], dict):
-        die(f"{settings_path()}: \"hooks\" должен быть объектом")
-    strip_ccm_hooks(data)
-    add_ccm_hooks(data, hook_command(installed))
-    # With auto-continue on, Claude Code waits for the reset and the session never stops at the limit.
-    data["autoContinueAtUsageLimit"] = False
-    changed = save_settings(real, data, old_text)
-    rc = ensure_on_path(bin_dir()) if walk else None
 
+def quiet_setup(total):
+    installed, changed = install_hooks()
     existing = list_accounts()[1:]
-    if walk:
-        print("\nШаг 2 из 3. Установка")
-        print(f"  ✓ ccm: {installed}")
-        print(f"  ✓ Настройки Claude Code: {settings_path()}" + (" (старая версия сохранена рядом)" if changed else ""))
-        if rc:
-            print(f"  ✓ Команда ccm добавлена в {rc}")
-        if total is None:
-            default = str(len(existing) + 1 if existing else 2)
-            while True:
-                answer = ask(f"\n  Сколько у вас аккаунтов Claude вместе с основным? [{default}] ", default)
-                if answer.isdigit() and 1 <= int(answer) <= 20:
-                    total = int(answer)
-                    break
-                print("  Введите число от 1 до 20.")
     wanted = [str(i) for i in range(2, total + 1)] if total else (existing or ["2"])
-    conflicts = {}
-    for name in sorted(set(existing) | set(wanted), key=natural_key):
-        found = prepare_account(name)
-        if found:
-            conflicts[name] = found
-    for name, items in conflicts.items():
-        say(f"аккаунт {name} оставил себе свои {', '.join(items)} (не общие с основным)")
+    prepare_accounts(set(existing) | set(wanted))
+    print(f"ccm {VERSION} установлен: {installed}")
+    print(f"settings.json: {'хуки добавлены' if changed else 'уже настроен'}")
+    print(f"аккаунты: {', '.join(list_accounts())}")
+    if not on_path(bin_dir()):
+        say(f'{bin_dir()} нет в PATH. Добавьте в ~/.zshrc строку: export PATH="{bin_dir()}:$PATH"')
+    print("Дальше: ccm login — вход в аккаунты и токены для фоновых задач")
+    return 0
 
+
+def wizard(claude, total):
+    print()
+    line(paint("✦ ccm", "accent", "bold") + "  Claude Code на нескольких аккаунтах" + paint(f"  {VERSION}", "dim"))
+    line(paint("Кончится лимит у одного аккаунта — работа сама продолжится на следующем.", "dim"))
+    print()
+    line("Установка в три шага:")
+    for index, (title, about) in enumerate(STEPS, start=1):
+        line(paint(str(index), "accent", "bold") + "  " + title.ljust(10) + paint(about, "dim"), 4)
+    print()
+    pause("начать" + paint("   Ctrl+C — выйти", "dim"), after_gap=True)
+
+    stepper(0)
+    with spinner("Ищу Claude Code…"):
+        version = claude_version(claude)
+    done(f"Claude Code {version}" if version else "Claude Code найден")
+    with spinner("Проверяю вход в основной аккаунт…"):
+        status = auth_status(MAIN, claude)
+    if not status.get("loggedIn"):
+        line("Claude Code ещё не вошёл в аккаунт. Откроется браузер: войдите в свой основной аккаунт Claude.")
+        pause("открыть браузер")
+        _, output = claude_screen([claude, "auth", "login"], account_env(MAIN), "вход в основной аккаунт")
+        with spinner("Проверяю вход…"):
+            status = auth_status(MAIN, claude)
+        if not status.get("loggedIn"):
+            show_tail(output)
+            die("основной аккаунт не вошёл. Запустите установку ещё раз")
+    done(f"Основной аккаунт: {status.get('email') or 'вход выполнен'}")
+
+    stepper(1)
+    line("Что изменится:")
+    line(f"команда ccm в {tilde(bin_dir())}", 4, paint("•", "accent"))
+    line(f"2 хука в настройках Claude Code ({tilde(settings_path())}); прежние настройки сохраню рядом",
+         4, paint("•", "accent"))
+    if not on_path(bin_dir()):
+        line(f"{tilde(bin_dir())} в PATH ({tilde(shell_rc())})", 4, paint("•", "accent"))
+    print()
+    pause("установить")
+    with spinner("Устанавливаю…"):
+        installed, changed = install_hooks()
+        rc = ensure_on_path(bin_dir())
+    done(f"Команда ccm: {tilde(installed)}")
+    done("Настройки Claude Code: " + ("хуки добавлены, прежние сохранены рядом" if changed else "уже были настроены"))
+    if rc:
+        done(f"PATH: {tilde(rc)}")
+
+    stepper(2)
+    existing = list_accounts()[1:]
+    if total is None:
+        default = str(len(existing) + 1 if existing else 2)
+        while True:
+            answer = ask(f"  {paint('?', 'accent')} Сколько у вас аккаунтов Claude вместе с основным? "
+                         f"{paint(f'({default})', 'dim')} {paint('›', 'accent')} ", default)
+            if answer.isdigit() and 1 <= int(answer) <= 20:
+                total = int(answer)
+                break
+            fail("Введите число от 1 до 20.")
+    prepare_accounts(set(existing) | {str(i) for i in range(2, total + 1)})
     accounts = list_accounts()
-    if not walk:
-        print(f"ccm {VERSION} установлен: {installed}")
-        print(f"settings.json: {'хуки добавлены' if changed else 'уже настроен'}")
-        print(f"аккаунты: {', '.join(accounts)}")
-        path_dirs = [os.path.realpath(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p]
-        if os.path.realpath(bin_dir()) not in path_dirs:
-            say(f'{bin_dir()} нет в PATH. Добавьте в ~/.zshrc строку: export PATH="{bin_dir()}:$PATH"')
-        print("Дальше: ccm login — вход в аккаунты и токены для фоновых задач")
-        return 0
-
-    print(f"\nШаг 3 из 3. Вход в аккаунты {accounts[1]}–{accounts[-1]}" if len(accounts) > 2
-          else "\nШаг 3 из 3. Вход в аккаунт 2" if len(accounts) == 2 else "\nШаг 3 из 3. Других аккаунтов нет")
     if len(accounts) > 1:
-        print("  Для каждого аккаунта браузер откроется два раза: вход и токен для фоновых задач.\n"
-              "  Оба раза входите в этот аккаунт.")
+        hint("Для каждого аккаунта браузер откроется два раза: вход и токен для фоновых задач.")
+    else:
+        hint("Других аккаунтов нет. Подключить позже: ccm setup")
     for position, name in enumerate(accounts[1:], start=2):
         connect_account(name, claude, position, len(accounts))
 
-    print("\nГотово.\n")
-    cmd_status([])
+    stepper(len(STEPS))
+    with spinner("Собираю итог…"):
+        statuses = _parallel(accounts, lambda n: auth_status(n, claude))
     print()
-    print(USAGE, end="")
-    tail = ["Уже открытые окна Claude Code перезапустите, чтобы они подхватили настройки."]
+    line(paint("Готово!", "ok", "bold") + " Аккаунты:")
+    emails = {n: (statuses.get(n) or {}).get("email") if (statuses.get(n) or {}).get("loggedIn") else None
+              for n in accounts}
+    name_width = max(len(n) for n in accounts)
+    email_width = max(len(e or "—") for e in emails.values())
+    for name in accounts:
+        if name == MAIN:
+            note = paint("основной", "dim")
+        elif not emails[name]:
+            note = paint(f"не вошёл — ccm login {name}", "warn")
+        elif read_token(name):
+            note = paint("✓ токен", "ok")
+        else:
+            note = paint(f"нет токена — ccm token {name}", "warn")
+        line(f"{name.ljust(name_width)}  {(emails[name] or '—').ljust(email_width)}  {note}", 4)
+    warn_duplicates(statuses)
+    print()
+    line(paint("Как пользоваться", "bold"))
+    for command, meaning in (("ccm", "запускайте вместо claude: кончится лимит — работа продолжится на другом аккаунте"),
+                             ("claude --bg …", "фоновые задачи — как обычно, они переедут сами"),
+                             ("ccm status", "какие аккаунты подключены и у каких кончился лимит")):
+        line(paint(command.ljust(14), "accent") + meaning, 4)
+    print()
     if rc:
-        tail.insert(0, "Откройте новое окно терминала: в этом команда ccm ещё не найдётся.")
-    for line in tail:
-        print(line)
+        line("Откройте новое окно терминала: в этом команда ccm ещё не найдётся.", 2, paint("!", "warn"))
+    line("Перезапустите открытые окна Claude Code, чтобы они подхватили настройки.", 2, paint("!", "warn"))
+    print()
     return 0
 
 
@@ -1609,7 +1841,7 @@ def cmd_token(argv):
             token_path(name).unlink()
         say(f"токен аккаунта {name} удалён")
         return 0
-    return 0 if obtain_token(name, claude_bin()) else 1
+    return 0 if obtain_token(name, claude_bin(), confirm=False, indent=2) else 1
 
 
 def warn_duplicates(statuses):

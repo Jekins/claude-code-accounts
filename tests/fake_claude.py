@@ -77,6 +77,10 @@ if args[:1] == ["--help"]:
     print(HELP)
     sys.exit(0)
 
+if args[:1] == ["--version"]:
+    print("2.1.335 (Claude Code)")
+    sys.exit(0)
+
 if args[:2] == ["daemon", "status"]:
     state = running_daemon()
     print(f"pid:     {state['pid']}" if state else "no daemon running")

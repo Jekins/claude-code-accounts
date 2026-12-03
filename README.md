@@ -17,11 +17,11 @@ Paste one command into a terminal:
 curl -fsSL https://raw.githubusercontent.com/Jekins/claude-code-accounts/main/install.sh | sh
 ```
 
-A setup wizard then walks you through three steps:
+A setup wizard then walks you through three steps, waiting for Enter before each step and before each browser window:
 
-1. Checks that you are signed in to your main account.
-2. Installs `ccm` and asks how many accounts you have.
-3. Connects your other accounts one by one. For each, the browser opens twice: to sign in, and to create a token for background tasks. Both times sign in to **that** account. If the browser signs you in to your main account on its own, open the link from the terminal in a private window.
+1. **Check:** finds Claude Code and checks that you are signed in to your main account.
+2. **Install:** shows what will change, then installs `ccm` and its hooks.
+3. **Accounts:** asks how many accounts you have and connects the others one by one. For each, the browser opens twice: to sign in, and to create a token for background tasks. Both times sign in to **that** account. If the browser signs you in to your main account on its own, open the link from the Claude Code screen in a private window.
 
 At the end the wizard shows which accounts are connected and briefly explains how to use them.
 

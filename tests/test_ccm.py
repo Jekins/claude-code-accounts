@@ -459,35 +459,38 @@ class WizardTest(SandboxTest):
         return json.loads(path.read_text())["logins"] if path.exists() else {}
 
     def test_walks_through_every_account_and_explains_usage(self):
-        result = self.wizard("3\n\n\n", FAKE_LOGGED_OUT="2,3")
+        # Enter to start, Enter to install, the count, then Enter before each browser: login and token.
+        result = self.wizard("\n\n3\n" + "\n\n" * 2, FAKE_LOGGED_OUT="2,3")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.token("2"), self.token("3")), (fake_token("2"), fake_token("3")))
         self.assertEqual(self.logins(), {"2": 1, "3": 1})
-        for text in ("Шаг 3 из 3", "✓ Вход: 2@example.com", "✓ Вход: 3@example.com", "Как пользоваться"):
+        for text in ("Шаг 1 из 3", "Claude Code 2.1.335", "Основной аккаунт: main@example.com", "Шаг 3 из 3",
+                     "✓ Вход: 2@example.com", "✓ Вход: 3@example.com", "Готово!", "Как пользоваться"):
             self.assertIn(text, result.stdout)
         self.assertTrue(ccm.has_ccm_hook(self.box.settings()))
 
     def test_rerun_skips_accounts_that_are_ready(self):
-        self.wizard("3\n\n\n", FAKE_LOGGED_OUT="2,3")
-        result = self.wizard("\n", FAKE_LOGGED_OUT="2,3")
+        self.wizard("\n\n3\n" + "\n\n" * 2, FAKE_LOGGED_OUT="2,3")
+        result = self.wizard("\n\n\n", FAKE_LOGGED_OUT="2,3")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.logins(), {"2": 1, "3": 1})
         self.assertEqual(result.stdout.count("Токен уже есть"), 2)
 
     def test_asks_again_when_the_browser_signs_in_as_main(self):
-        result = self.wizard("2\n\n\n\n", FAKE_LOGGED_OUT="2", FAKE_SAME_EMAIL="2")
+        # Login, "sign in again?" (yes by default), login again, then the token.
+        result = self.wizard("\n\n2\n" + "\n\n\n\n", FAKE_LOGGED_OUT="2", FAKE_SAME_EMAIL="2")
         self.assertIn("уже подключён как аккаунт main", result.stdout)
         self.assertEqual(self.logins(), {"2": 2})
         self.assertIn("✓ Вход: 2@example.com", result.stdout)
         self.assertEqual(self.token("2"), fake_token("2"))
 
     def test_pasted_token_when_the_screen_shows_none(self):
-        result = self.wizard(f"2\n\n{fake_token('2')}\n", FAKE_LOGGED_OUT="2", FAKE_TOKEN_GARBLED="2")
-        self.assertIn("Не вышло забрать токен", result.stdout)
+        result = self.wizard(f"\n\n2\n\n\n{fake_token('2')}\n", FAKE_LOGGED_OUT="2", FAKE_TOKEN_GARBLED="2")
+        self.assertIn("Claude Code не показал токен", result.stdout)
         self.assertEqual(self.token("2"), fake_token("2"))
 
     def test_puts_ccm_on_path_and_uninstall_takes_it_back(self):
-        result = self.wizard("1\n", PATH=os.environ["PATH"], SHELL="/bin/zsh")
+        result = self.wizard("\n\n1\n", PATH=os.environ["PATH"], SHELL="/bin/zsh")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         rc = self.box.home / ".zshrc"
         self.assertIn(f'export PATH="{self.box.bin}:$PATH"', rc.read_text())
