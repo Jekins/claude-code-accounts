@@ -26,7 +26,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "1.6.1"
+VERSION = "1.6.2"
 MAIN = "main"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 TOKEN_RE = re.compile(r"^sk-ant-oat01-[A-Za-z0-9_-]{20,}$")
@@ -123,6 +123,14 @@ def say(msg):
 def log(msg):
     # Detached commands write their stderr to state/ccm.log.
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}", file=sys.stderr, flush=True)
+
+
+def log_file(msg):
+    """A line in state/ccm.log also from a command run in a terminal, whose stderr is the screen."""
+    with contextlib.suppress(OSError):
+        log_path().parent.mkdir(parents=True, exist_ok=True)
+        with open(log_path(), "a") as out:
+            out.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
 
 
 def env_float(name, default):
@@ -1170,12 +1178,12 @@ def check_account(name, claude):
     """Asks the account for its quota and marks it used up at the switch point, as switching reads it."""
     info = probe(name, claude)
     if info is None:
-        log(f"check {name}: no answer")
+        log_file(f"check {name}: no answer")
         return None
     until = exhausted_until(info)
     if until:
         set_mark(name, until, f"check: {quota_text(info)}", "check")
-        log(f"check {name}: running out ({quota_text(info)}), until {fmt_time(until)}")
+        log_file(f"check {name}: running out ({quota_text(info)}), until {fmt_time(until)}")
     return info
 
 

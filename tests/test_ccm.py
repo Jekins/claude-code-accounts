@@ -332,6 +332,9 @@ class SwitchTest(SandboxTest):
     def test_status_quota_marks_an_account_at_the_switch_point(self):
         self.setup_accounts(3)
         result = self.box.ccm("status", "--quota", "--json", FAKE_UTIL="3=0.98")
+        self.assertNotIn("running out", result.stderr)
+        log = (self.box.home / ".claude-accounts" / "state" / "ccm.log").read_text()
+        self.assertIn("check 3: running out", log)
         accounts = {account["name"]: account for account in json.loads(result.stdout)["accounts"]}
         self.assertIn("ran out, back at", accounts["3"]["badge"])
         self.assertNotIn("ran out", accounts["2"]["badge"])
