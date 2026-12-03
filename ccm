@@ -26,7 +26,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 MAIN = "main"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 TOKEN_RE = re.compile(r"^sk-ant-oat01-[A-Za-z0-9_-]{20,}$")
@@ -1396,7 +1396,8 @@ COLOR = {"always": False}
 def paint(text, *styles):
     if not text or not styles or "NO_COLOR" in os.environ:
         return text
-    if not COLOR["always"] and (not sys.stdout.isatty() or os.environ.get("TERM") == "dumb"):
+    if not COLOR["always"] and os.environ.get("CCM_COLOR") != "1" \
+            and (not sys.stdout.isatty() or os.environ.get("TERM") == "dumb"):
         return text
     return "".join(f"\x1b[{STYLES[s]}m" for s in styles) + text + "\x1b[0m"
 
@@ -1698,6 +1699,7 @@ def claude_version(claude):
 
 def install_hooks():
     installed = install_self()
+    install_plugin()
     real, data, old_text = load_settings()
     if "hooks" in data and not isinstance(data["hooks"], dict):
         die(f"{settings_path()}: \"hooks\" must be an object")
@@ -1780,6 +1782,7 @@ def wizard(claude, total):
     line(f"the ccm command in {tilde(bin_dir())}", 4, paint("•", "accent"))
     line(f"2 hooks in the Claude Code settings ({tilde(settings_path())}); a copy of the old settings stays next to them",
          4, paint("•", "accent"))
+    line(f"the /ccm command for Claude Code ({tilde(plugin_dir())})", 4, paint("•", "accent"))
     if not on_path(bin_dir()):
         line(f"{tilde(bin_dir())} on PATH ({tilde(shell_rc())})", 4, paint("•", "accent"))
     print()
@@ -1789,12 +1792,10 @@ def wizard(claude, total):
         rc = ensure_on_path(bin_dir())
     done(f"ccm command: {tilde(installed)}")
     done("Claude Code settings: " + ("hooks added, a copy of the old settings kept" if changed else "already set up"))
+    if plugin_is_ours():
+        done("Claude Code command: /ccm")
     if rc:
         done(f"PATH: {tilde(rc)}")
-    if not statusline_is_on():
-        print()
-        if yes("Show every account's usage at the bottom of Claude Code sessions?"):
-            statusline_on()
 
     stepper(2)
     existing = list_accounts()[1:]
@@ -1841,6 +1842,7 @@ def wizard(claude, total):
     for command, meaning in (("ccm", "run it instead of claude: when an account runs out, work carries on with another"),
                              ("claude --bg …", "background tasks as usual: they move by themselves"),
                              ("ccm status", "your accounts, their usage and which have run out"),
+                             ("/ccm", "the same inside Claude Code, checked now"),
                              ("ccm update", "install the latest version of ccm")):
         line(paint(command.ljust(16), "accent") + meaning, 4)
     print()
@@ -1982,6 +1984,7 @@ def setup_warnings(accounts):
 
 def cmd_status(argv):
     with_quota = "--quota" in argv
+    here = session_here() if "--here" in argv else None
     claude = claude_bin()
     accounts = list_accounts()
     current = read_current(accounts)
@@ -2004,7 +2007,7 @@ def cmd_status(argv):
         marker = paint("▸", "accent", "bold") if name == current else " "
         email = emails[name].ljust(email_width)
         line(f"{marker} {paint(name.ljust(name_width), 'bold')}  {email if name in signed else paint(email, 'dim')}  "
-             f"{status_badge(name, name in signed)}")
+             f"{status_badge(name, name in signed)}" + (paint("   ← this session", "accent") if name == here else ""))
         indent = 4 + name_width + 2
         if name not in signed:
             hint(f"sign in: ccm login {name}", indent)
@@ -2020,9 +2023,7 @@ def cmd_status(argv):
     hint(" · ".join([f"▸ the next ccm starts on {current}",
                      f"background tasks run on {daemon}" if daemon else "no background tasks running"]))
     if not with_quota:
-        hint("check usage on every account now: ccm status --quota")
-    if not statusline_is_on():
-        hint("see every account's usage inside Claude Code: ccm statusline on")
+        hint("check usage on every account now: ccm status --quota, or /ccm inside Claude Code")
     waiting = len(load_queue())
     if waiting:
         warn(f"background tasks waiting to move: {waiting} (log: {log_path()})")
@@ -2128,6 +2129,8 @@ def remove_path_lines():
 
 def cmd_uninstall(_argv):
     statusline_off(quiet=True)
+    if remove_plugin():
+        print(f"deleted the /ccm command: {plugin_dir()}")
     real, data, old_text = load_settings()
     strip_ccm_hooks(data)
     if save_settings(real, data, old_text):
@@ -2153,9 +2156,11 @@ HELP = f"""ccm {VERSION}: Claude Code on several accounts
   ccm as NAME [arguments]     claude under NAME only, without switching
   ccm add NAME / remove NAME  add an account with a name of your choice / sign out of it and remove it
   ccm sync                    copy MCP servers and project settings from the main account to the others
-  ccm statusline on|off       show every account's usage at the bottom of Claude Code sessions
+  ccm statusline on|off       always show every account's usage at the bottom of Claude Code sessions
   ccm update                  install the latest version of ccm
-  ccm uninstall               remove the hooks and ccm; accounts stay
+  ccm uninstall               remove the hooks, /ccm and ccm; accounts stay
+
+Inside Claude Code, /ccm shows every account and its usage, checked at that moment.
 
 Background tasks (claude --bg) start as usual: when an account runs out, ccm restarts the
 background-task daemon on the next account and continues them there.
@@ -2320,6 +2325,99 @@ def cmd_statusline(argv):
                 print(out.rstrip("\n"))
     print(statusline_text(this))
     return 0
+
+
+# ---------------------------------------------------------------- /ccm in Claude Code
+
+PLUGIN_NAME = "ccm"
+PLUGIN_MARK = "ccm (Claude Code on several accounts)"
+# A Claude Code plugin of function hooks: it serves /ccm itself, so the model is not called.
+PLUGIN_MODULE = """import type { Register } from 'claude-code'
+
+const CCM = __CCM__
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    await $.command.register({
+      name: 'ccm',
+      description: 'Every ccm account: its sign-in and 5h/7d usage, checked now',
+      immediate: true,
+    })
+    return next(e)
+  })
+
+  on('command.run', { command: 'ccm' }, async ($, e) => {
+    const env: Record<string, string> = e.presentation.isColorless ? {} : { CCM_COLOR: '1' }
+    try {
+      const session = (await $.process.hookEnv()).CLAUDE_CODE_SESSION_ID
+      if (session) env.CLAUDE_CODE_SESSION_ID = session
+    } catch {}
+    try {
+      const { exitCode, stdout, stderr } = await $.process.run([CCM, 'status', '--quota', '--here'], {
+        env,
+        timeoutMs: 120_000,
+      })
+      const text = (stdout.trim() ? stdout : stderr).replace(/^\\n+|\\s+$/g, '')
+      return { text: text || `ccm status ended with code ${exitCode}`, isTextDisplayOnly: true }
+    } catch (error) {
+      return { text: `ccm did not run: ${String(error)}`, isTextDisplayOnly: true }
+    }
+  })
+}
+"""
+
+
+def plugin_dir():
+    # Claude Code loads a plugin it finds in its skills folder by itself, in every account (the folder is shared).
+    return main_dir() / "skills" / PLUGIN_NAME
+
+
+def plugin_files():
+    manifest = {"name": PLUGIN_NAME, "version": VERSION, "author": {"name": "ccm"},
+                "description": f"The /ccm command of {PLUGIN_MARK}: every account and its usage"}
+    return {
+        ".claude-plugin/plugin.json": json.dumps(manifest, indent=2) + "\n",
+        "hooks/hooks.json": '{ "modules": ["./register.ts"] }\n',
+        "hooks/register.ts": PLUGIN_MODULE.replace("__CCM__", json.dumps(str(bin_dir() / "ccm"))),
+    }
+
+
+def plugin_is_ours():
+    manifest = read_json(plugin_dir() / ".claude-plugin" / "plugin.json", {})
+    return isinstance(manifest, dict) and PLUGIN_MARK in str(manifest.get("description") or "")
+
+
+def install_plugin():
+    """Writes the plugin behind /ccm, unless a folder of someone else's holds its place."""
+    root = plugin_dir()
+    if root.exists() and not plugin_is_ours():
+        warn(f"/ccm is not installed: {tilde(root)} is not ccm's")
+        return False
+    changed = False
+    for relative, text in plugin_files().items():
+        path = root / relative
+        try:
+            same = path.read_text() == text
+        except OSError:
+            same = False
+        if not same:
+            # Claude Code reloads the plugin on every change: write only what differs.
+            write_text_atomic(path, text, 0o644)
+            changed = True
+    return changed
+
+
+def remove_plugin():
+    if not plugin_is_ours():
+        return False
+    shutil.rmtree(str(plugin_dir()))
+    return True
+
+
+def session_here():
+    """The account of the Claude Code session that runs /ccm, or None when ccm cannot tell."""
+    found = hook_session({"session_id": os.environ.get("CLAUDE_CODE_SESSION_ID", "")})
+    return found[1] if found else session_account()
 
 
 DEFAULT_URL = "https://raw.githubusercontent.com/Jekins/claude-code-accounts/main/ccm"

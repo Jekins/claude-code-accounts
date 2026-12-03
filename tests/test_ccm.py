@@ -180,6 +180,28 @@ class SetupTest(SandboxTest):
         self.assertFalse((self.box.bin / "ccm").exists())
         self.assertTrue(self.box.account("2").is_dir())
 
+    def test_installs_the_ccm_command_for_claude_code(self):
+        self.setup_accounts(2)
+        root = self.box.home / ".claude" / "skills" / "ccm"
+        module = (root / "hooks" / "register.ts").read_text()
+        self.assertIn(json.dumps(str(self.box.bin / "ccm")), module)
+        self.assertIn("'status', '--quota', '--here'", module)
+        self.assertEqual(json.loads((root / ".claude-plugin" / "plugin.json").read_text())["name"], "ccm")
+        # Every account reaches it through the shared skills folder.
+        self.assertTrue((self.box.account("2") / "skills" / "ccm" / "hooks" / "register.ts").is_file())
+        self.assertEqual(self.box.ccm("uninstall").returncode, 0)
+        self.assertFalse(root.exists())
+
+    def test_leaves_a_skill_of_the_same_name_alone(self):
+        root = self.box.home / ".claude" / "skills" / "ccm"
+        root.mkdir(parents=True)
+        (root / "SKILL.md").write_text("mine")
+        result = self.setup_accounts(2)
+        self.assertIn("is not ccm's", result.stdout + result.stderr)
+        self.assertEqual(os.listdir(root), ["SKILL.md"])
+        self.box.ccm("uninstall")
+        self.assertEqual(os.listdir(root), ["SKILL.md"])
+
     def test_refuses_broken_settings(self):
         (self.box.home / ".claude" / "settings.json").write_text("{broken")
         result = self.box.ccm("setup", "2")
@@ -282,6 +304,15 @@ class SwitchTest(SandboxTest):
         cached = self.box.ccm("status")
         self.assertRegex(cached.stdout, r"5h [█░]{10}  25% .*just now")
         self.assertIn("check usage on every account now: ccm status --quota", cached.stdout)
+
+    def test_status_from_claude_code_marks_the_session_account(self):
+        self.setup_accounts(3)
+        result = self.box.ccm("status", "--here", CLAUDE_CONFIG_DIR=str(self.box.account("2")), CCM_COLOR="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("\x1b[", result.stdout)
+        marked = [row for row in (ccm.ANSI_RE.sub("", r) for r in result.stdout.splitlines()) if "← this session" in row]
+        self.assertEqual(len(marked), 1)
+        self.assertRegex(marked[0], r"^\s+2\s")
 
 
 class HookTest(SandboxTest):
@@ -464,20 +495,20 @@ class WizardTest(SandboxTest):
         return json.loads(path.read_text())["logins"] if path.exists() else {}
 
     def test_walks_through_every_account_and_explains_usage(self):
-        # Enter to start, Enter to install, yes to the usage line, the count, then Enter before each
-        # browser: login and token.
-        result = self.wizard("\n\n\n3\n" + "\n\n" * 2, FAKE_LOGGED_OUT="2,3")
+        # Enter to start, Enter to install, the count, then Enter before each browser: login and token.
+        result = self.wizard("\n\n3\n" + "\n\n" * 2, FAKE_LOGGED_OUT="2,3")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.token("2"), self.token("3")), (fake_token("2"), fake_token("3")))
         self.assertEqual(self.logins(), {"2": 1, "3": 1})
         for text in ("Step 1 of 3", "Claude Code 2.1.335", "Main account: main@example.com", "Step 3 of 3",
-                     "✓ Signed in: 2@example.com", "✓ Signed in: 3@example.com", "Done!", "How to use"):
+                     "✓ Signed in: 2@example.com", "✓ Signed in: 3@example.com", "Done!", "How to use",
+                     "Claude Code command: /ccm"):
             self.assertIn(text, result.stdout)
         self.assertTrue(ccm.has_ccm_hook(self.box.settings()))
-        self.assertTrue(ccm.is_ccm_statusline(self.box.settings().get("statusLine")))
+        self.assertNotIn("statusLine", self.box.settings())
 
     def test_rerun_skips_accounts_that_are_ready(self):
-        self.wizard("\n\n\n3\n" + "\n\n" * 2, FAKE_LOGGED_OUT="2,3")
+        self.wizard("\n\n3\n" + "\n\n" * 2, FAKE_LOGGED_OUT="2,3")
         result = self.wizard("\n\n\n", FAKE_LOGGED_OUT="2,3")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.logins(), {"2": 1, "3": 1})
@@ -485,19 +516,19 @@ class WizardTest(SandboxTest):
 
     def test_asks_again_when_the_browser_signs_in_as_main(self):
         # Login, "sign in again?" (yes by default), login again, then the token.
-        result = self.wizard("\n\n\n2\n" + "\n\n\n\n", FAKE_LOGGED_OUT="2", FAKE_SAME_EMAIL="2")
+        result = self.wizard("\n\n2\n" + "\n\n\n\n", FAKE_LOGGED_OUT="2", FAKE_SAME_EMAIL="2")
         self.assertIn("already connected as account main", result.stdout)
         self.assertEqual(self.logins(), {"2": 2})
         self.assertIn("✓ Signed in: 2@example.com", result.stdout)
         self.assertEqual(self.token("2"), fake_token("2"))
 
     def test_pasted_token_when_the_screen_shows_none(self):
-        result = self.wizard(f"\n\n\n2\n\n\n{fake_token('2')}\n", FAKE_LOGGED_OUT="2", FAKE_TOKEN_GARBLED="2")
+        result = self.wizard(f"\n\n2\n\n\n{fake_token('2')}\n", FAKE_LOGGED_OUT="2", FAKE_TOKEN_GARBLED="2")
         self.assertIn("Claude Code showed no token", result.stdout)
         self.assertEqual(self.token("2"), fake_token("2"))
 
     def test_puts_ccm_on_path_and_uninstall_takes_it_back(self):
-        result = self.wizard("\n\nn\n1\n", PATH=os.environ["PATH"], SHELL="/bin/zsh")
+        result = self.wizard("\n\n1\n", PATH=os.environ["PATH"], SHELL="/bin/zsh")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         rc = self.box.home / ".zshrc"
         self.assertIn(f'export PATH="{self.box.bin}:$PATH"', rc.read_text())
