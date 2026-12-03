@@ -42,7 +42,7 @@ To connect more accounts, run the install command again. The wizard skips accoun
 
 ## Usage of every account inside Claude Code
 
-Type `/ccm` in any Claude Code session. It checks every account right then and shows what `ccm status --quota` shows, with `← this session` next to the account the session runs on. It takes a few seconds and works while Claude is busy. Claude does not read the output, so it does not end up in the conversation.
+Type `/ccm` in any Claude Code session, even while Claude is working: like `/usage`, it does not wait for the turn to end. A panel opens over the prompt, checks every account in a few seconds and shows each one's sign-in and 5h/7d usage, with `← this session` next to the account the session runs on. Esc closes it. Nothing of it goes into the conversation.
 
 `/ccm` is a small Claude Code plugin that `ccm` writes to `~/.claude/skills/ccm`. Claude Code loads it by itself, in every account. Restart Claude Code windows that were open during setup.
 
@@ -102,7 +102,7 @@ Background tasks run on the daemon's sign-in, and the daemon has one sign-in: th
 | `ccm login [NAME]` | signs in to accounts that are not signed in and creates missing tokens; with NAME, signs in to that account again |
 | `ccm token NAME [--remove]` | creates the account's background-task token again, or deletes it |
 | `ccm status [--quota]` | accounts, sign-ins, tokens, which have run out, where background tasks run, and 5h/7d usage from the last check; `--quota` checks every account now |
-| `/ccm` (inside Claude Code) | every account and its usage, checked now; Claude does not read it |
+| `/ccm` (inside Claude Code) | a panel with every account and its usage, checked now, even while Claude works; Esc closes it |
 | `ccm statusline on` / `off` | always show every account's usage at the bottom of Claude Code sessions / put your status line back |
 | `ccm update` | install the latest version of `ccm` |
 | `ccm use NAME` | the next run starts on this account |

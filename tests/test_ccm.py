@@ -183,12 +183,19 @@ class SetupTest(SandboxTest):
     def test_installs_the_ccm_command_for_claude_code(self):
         self.setup_accounts(2)
         root = self.box.home / ".claude" / "skills" / "ccm"
-        module = (root / "hooks" / "register.ts").read_text()
+        module = (root / "hooks" / "register.tsx").read_text()
         self.assertIn(json.dumps(str(self.box.bin / "ccm")), module)
-        self.assertIn("'status', '--quota', '--here'", module)
-        self.assertEqual(json.loads((root / ".claude-plugin" / "plugin.json").read_text())["name"], "ccm")
+        self.assertIn("'status', '--quota', '--here', '--json'", module)
+        self.assertIn("closeOnEscape: true", module)
+        manifest = json.loads((root / ".claude-plugin" / "plugin.json").read_text())
+        self.assertEqual((manifest["name"], manifest["types"]), ("ccm", "./types/index.d.ts"))
+        self.assertIn("ccm: { view: Shaped<CcmView> }", (root / "types" / "index.d.ts").read_text())
         # Every account reaches it through the shared skills folder.
-        self.assertTrue((self.box.account("2") / "skills" / "ccm" / "hooks" / "register.ts").is_file())
+        self.assertTrue((self.box.account("2") / "skills" / "ccm" / "hooks" / "register.tsx").is_file())
+        # A file an earlier version wrote goes on the next run.
+        (root / "hooks" / "register.ts").write_text("old")
+        self.setup_accounts(2)
+        self.assertFalse((root / "hooks" / "register.ts").exists())
         self.assertEqual(self.box.ccm("uninstall").returncode, 0)
         self.assertFalse(root.exists())
 
@@ -296,14 +303,31 @@ class SwitchTest(SandboxTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("2@example.com", result.stdout)
         self.assertIn("ran out, back at", result.stdout)
-        self.assertRegex(result.stdout, r"5h [█░]{10}  25%")
+        self.assertRegex(result.stdout, r"5h [█░]{10} +25%")
         self.assertIn("! no token", result.stdout)
         self.assertIn("no background tasks running", result.stdout)
         self.assertNotIn("\x1b[", result.stdout)
         # Without --quota the usage the last check left behind is shown, with its age.
         cached = self.box.ccm("status")
-        self.assertRegex(cached.stdout, r"5h [█░]{10}  25% .*just now")
+        self.assertRegex(cached.stdout, r"5h [█░]{10} +25% .*just now")
         self.assertIn("check usage on every account now: ccm status --quota", cached.stdout)
+
+    def test_status_json_for_the_ccm_command(self):
+        self.setup_accounts(3)
+        self.box.ccm("go", FAKE_LIMIT="main")
+        result = self.box.ccm("status", "--quota", "--here", "--json", CLAUDE_CONFIG_DIR=str(self.box.account("2")))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual((report["version"], report["switchAt"], report["quota"]), (ccm.VERSION, 0.97, True))
+        accounts = {account["name"]: account for account in report["accounts"]}
+        self.assertEqual(list(accounts), ["main", "2", "3"])
+        self.assertTrue(accounts["2"]["here"])
+        self.assertFalse(accounts["main"]["here"])
+        self.assertEqual(accounts["main"]["tone"], "err")
+        self.assertIn("ran out, back at", accounts["main"]["badge"])
+        self.assertEqual(accounts["2"]["windows"], [{"label": "5h", "used": 0.25, "level": "ok"},
+                                                    {"label": "7d", "used": 0.5, "level": "ok"}])
+        self.assertEqual(accounts["2"]["email"], "2@example.com")
 
     def test_status_from_claude_code_marks_the_session_account(self):
         self.setup_accounts(3)

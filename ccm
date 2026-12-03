@@ -26,7 +26,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 MAIN = "main"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 TOKEN_RE = re.compile(r"^sk-ant-oat01-[A-Za-z0-9_-]{20,}$")
@@ -1930,38 +1930,48 @@ def ago(seconds):
     return f"{round(seconds / 86400)} days ago"
 
 
+def share_level(share):
+    return "err" if share >= switch_at() else "warn" if share >= 0.75 else "ok"
+
+
 def usage_bar(share, width=10):
     filled = min(width, max(1 if share > 0 else 0, round(share * width)))
-    color = "err" if share >= switch_at() else "warn" if share >= 0.75 else "ok"
-    return paint("█" * filled, color) + paint("░" * (width - filled), "dim")
+    return paint("█" * filled, share_level(share)) + paint("░" * (width - filled), "dim")
 
 
-def usage_line(info, now):
-    """The 5h and 7d windows as bars; a window whose reset time has passed starts afresh, so its old share is not shown."""
+def windows_of(info, now):
+    """The 5h and 7d windows; a window whose reset time has passed starts afresh, so its old share is None."""
     windows = info.get("unifiedWindows") if isinstance(info.get("unifiedWindows"), dict) else {}
-    parts = []
-    for key, short in (("five_hour", "5h"), ("seven_day", "7d")):
+    found = []
+    for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
         window = windows.get(key)
         if not isinstance(window, dict) or window.get("utilization") is None:
             continue
         reset = _epoch(window.get("resetsAt"))
-        if reset and reset <= now:
-            parts.append(f"{short} {paint('░' * 10, 'dim')}    " + paint("–", "dim"))
-            continue
-        share = float(window["utilization"])
-        parts.append(f"{short} {usage_bar(share)} {round(share * 100):>3}%")
-    return "   ".join(parts)
+        share = None if reset and reset <= now else float(window["utilization"])
+        found.append({"label": label, "used": share, "level": "dim" if share is None else share_level(share)})
+    return found
 
 
-def status_badge(name, signed_in):
+def usage_line(windows):
+    parts = []
+    for window in windows:
+        if window["used"] is None:
+            parts.append(f"{window['label']} {paint('░' * 10, 'dim')}   {paint('   –', 'dim')}")
+        else:
+            parts.append(f"{window['label']} {usage_bar(window['used'])}   {round(window['used'] * 100):>3}%")
+    return "      ".join(parts)
+
+
+def badge_of(name, signed_in):
     until = limited_until(name)
     if not signed_in:
-        return paint("✗ not signed in", "err")
+        return "✗ not signed in", "err"
     if until:
-        return paint(f"✗ ran out, back at {fmt_time(until)}", "err")
+        return f"✗ ran out, back at {fmt_time(until)}", "err"
     if name != MAIN and not read_token(name):
-        return paint("! no token", "warn")
-    return paint("● ready", "ok")
+        return "! no token", "warn"
+    return "● ready", "ok"
 
 
 def setup_warnings(accounts):
@@ -1982,7 +1992,8 @@ def setup_warnings(accounts):
     return found
 
 
-def cmd_status(argv):
+def status_report(argv):
+    """What `ccm status` shows, as data: printed as text, or as JSON (--json) for /ccm in Claude Code."""
     with_quota = "--quota" in argv
     here = session_here() if "--here" in argv else None
     claude = claude_bin()
@@ -1996,44 +2007,70 @@ def cmd_status(argv):
             _parallel(sorted(signed), lambda n: probe(n, claude))
         daemon = daemon_account(claude, account_env(MAIN))
     now = time.time()
-    emails = {n: ((statuses[n].get("email") or "?") if n in signed else "—") for n in accounts}
-    name_width = max(len(n) for n in accounts)
-    email_width = max(len(e) for e in emails.values())
-    print()
-    line(paint("✦ ccm", "accent", "bold") + paint(f"  {VERSION} · {len(accounts)} accounts · switches at "
-                                                  f"{round(switch_at() * 100)}% of the 5h or 7d window", "dim"))
-    print()
+    rows = []
     for name in accounts:
-        marker = paint("▸", "accent", "bold") if name == current else " "
-        email = emails[name].ljust(email_width)
-        line(f"{marker} {paint(name.ljust(name_width), 'bold')}  {email if name in signed else paint(email, 'dim')}  "
-             f"{status_badge(name, name in signed)}" + (paint("   ← this session", "accent") if name == here else ""))
-        indent = 4 + name_width + 2
+        badge, tone = badge_of(name, name in signed)
+        usage = read_usage(name) if name in signed else None
+        windows = windows_of(usage["info"], now) if usage else []
+        notes = []
         if name not in signed:
-            hint(f"sign in: ccm login {name}", indent)
-            continue
-        usage = read_usage(name)
-        if usage:
-            line(usage_line(usage["info"], now) + paint(f"   {ago(now - float(usage.get('time') or 0))}", "dim"), indent)
-        else:
-            hint("usage not checked yet", indent)
-        if name != MAIN and not read_token(name):
-            hint(f"background tasks will not move here: ccm token {name}", indent)
-    print()
-    hint(" · ".join([f"▸ the next ccm starts on {current}",
-                     f"background tasks run on {daemon}" if daemon else "no background tasks running"]))
-    if not with_quota:
-        hint("check usage on every account now: ccm status --quota, or /ccm inside Claude Code")
+            notes.append(f"sign in: ccm login {name}")
+        elif not windows:
+            notes.append("usage not checked yet")
+        elif name != MAIN and not read_token(name):
+            notes.append(f"background tasks will not move here: ccm token {name}")
+        rows.append({
+            "name": name, "email": (statuses[name].get("email") or "?") if name in signed else None,
+            "signedIn": name in signed, "badge": badge, "tone": tone, "here": name == here, "next": name == current,
+            "windows": windows, "age": ago(now - float(usage.get("time") or 0)) if windows else None, "notes": notes,
+        })
+    warnings = []
     waiting = len(load_queue())
     if waiting:
-        warn(f"background tasks waiting to move: {waiting} (log: {log_path()})")
-    for message in duplicate_warnings(statuses) + setup_warnings(accounts):
+        warnings.append(f"background tasks waiting to move: {waiting} (log: {log_path()})")
+    return {"version": VERSION, "switchAt": switch_at(), "quota": with_quota, "accounts": rows, "next": current,
+            "daemon": daemon, "warnings": warnings + duplicate_warnings(statuses) + setup_warnings(accounts),
+            "update": newer_version()}
+
+
+def print_status(report):
+    accounts = report["accounts"]
+    name_width = max(len(a["name"]) for a in accounts)
+    email_width = max(len(a["email"] or "—") for a in accounts)
+    print()
+    line(paint("✦ ccm", "accent", "bold") + paint(f"  {VERSION} · {len(accounts)} accounts · switches at "
+                                                  f"{round(report['switchAt'] * 100)}% of the 5h or 7d window", "dim"))
+    print()
+    for account in accounts:
+        marker = paint("▸", "accent", "bold") if account["next"] else " "
+        email = (account["email"] or "—").ljust(email_width)
+        line(f"{marker} {paint(account['name'].ljust(name_width), 'bold')}   "
+             f"{email if account['signedIn'] else paint(email, 'dim')}   {paint(account['badge'], account['tone'])}"
+             + (paint("   ← this session", "accent") if account["here"] else ""))
+        indent = 4 + name_width + 3
+        if account["windows"]:
+            line(usage_line(account["windows"]) + paint(f"      {account['age']}", "dim"), indent)
+        for note in account["notes"]:
+            hint(note, indent)
+        print()
+    hint(" · ".join([f"▸ the next ccm starts on {report['next']}",
+                     f"background tasks run on {report['daemon']}" if report["daemon"] else "no background tasks running"]))
+    if not report["quota"]:
+        hint("check usage on every account now: ccm status --quota, or /ccm inside Claude Code")
+    for message in report["warnings"]:
         warn(message)
-    latest = newer_version()
-    if latest:
-        line(paint(f"ccm {latest} is available (you have {VERSION}): ", "accent") + paint("ccm update", "accent", "bold"),
+    if report["update"]:
+        line(paint(f"ccm {report['update']} is available (you have {VERSION}): ", "accent") + paint("ccm update", "accent", "bold"),
              2, paint("↑", "accent", "bold"))
     print()
+
+
+def cmd_status(argv):
+    report = status_report(argv)
+    if "--json" in argv:
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        print_status(report)
     return 0
 
 
@@ -2332,9 +2369,70 @@ def cmd_statusline(argv):
 PLUGIN_NAME = "ccm"
 PLUGIN_MARK = "ccm (Claude Code on several accounts)"
 # A Claude Code plugin of function hooks: it serves /ccm itself, so the model is not called.
-PLUGIN_MODULE = """import type { Register } from 'claude-code'
+PLUGIN_MODULE = r"""import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
+
+import type { CcmAccount, CcmReport, CcmView, CcmWindow } from '../types'
 
 const CCM = __CCM__
+const PANE = 'ccm'
+// The tag changes with the report's shape, so a newer plugin never draws an older report.
+const view = atom({ plugin: 'ccm', key: 'view' } as const, { phase: 'idle' } as CcmView, { shape: 'view-1' })
+const TONE = { ok: 'success', warn: 'warning', err: 'error', dim: 'inactive' } as const
+
+async function childEnv($: EngineInterface, isColorless: boolean) {
+  const env: Record<string, string> = isColorless ? {} : { CCM_COLOR: '1' }
+  try {
+    const session = (await $.process.hookEnv()).CLAUDE_CODE_SESSION_ID
+    if (session) env.CLAUDE_CODE_SESSION_ID = session
+  } catch {}
+  return env
+}
+
+function paneRows(report?: CcmReport) {
+  if (!report) return 19
+  return 7 + 3 * report.accounts.length + report.warnings.length + (report.update ? 1 : 0)
+}
+
+function openPane($: EngineInterface, rows: number) {
+  // columns: as wide as a dock beside a fullscreen transcript may be, so the table keeps its columns.
+  return $.ui.open({ id: PANE, title: 'ccm accounts', focus: true, closeOnEscape: true, holdToasts: true, rows, columns: 72 })
+}
+
+async function check($: EngineInterface, env: Record<string, string>, rows: number) {
+  let next: CcmView
+  try {
+    const { exitCode, stdout, stderr } = await $.process.run([CCM, 'status', '--quota', '--here', '--json'], {
+      env,
+      timeoutMs: 120_000,
+    })
+    next = exitCode === 0
+      ? { phase: 'ready', report: JSON.parse(stdout) as CcmReport }
+      : { phase: 'failed', error: (stderr || stdout).trim() || `ccm status ended with code ${exitCode}` }
+  } catch (error) {
+    next = { phase: 'failed', error: `ccm did not run: ${String(error)}` }
+  }
+  await update($, view, old => (next.phase === 'failed' ? { ...next, report: old.report } : next))
+  const isOpen = (await $.ui.panes()).some(pane => pane.id === PANE)
+  if (isOpen && next.report && paneRows(next.report) !== rows) await openPane($, paneRows(next.report))
+}
+
+async function textStatus($: EngineInterface, env: Record<string, string>) {
+  try {
+    const { exitCode, stdout, stderr } = await $.process.run([CCM, 'status', '--quota', '--here'], {
+      env,
+      timeoutMs: 120_000,
+    })
+    const text = (stdout.trim() ? stdout : stderr).replace(/^\n+|\s+$/g, '')
+    return { text: text || `ccm status ended with code ${exitCode}`, isTextDisplayOnly: true as const }
+  } catch (error) {
+    return { text: `ccm did not run: ${String(error)}`, isTextDisplayOnly: true as const }
+  }
+}
+
+function filled(share: number) {
+  return Math.min(10, Math.max(share > 0 ? 1 : 0, Math.round(share * 10)))
+}
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
@@ -2346,25 +2444,151 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // Like /usage: a dialog over the prompt, there at once, even while Claude works; Esc closes it.
   on('command.run', { command: 'ccm' }, async ($, e) => {
-    const env: Record<string, string> = e.presentation.isColorless ? {} : { CCM_COLOR: '1' }
-    try {
-      const session = (await $.process.hookEnv()).CLAUDE_CODE_SESSION_ID
-      if (session) env.CLAUDE_CODE_SESSION_ID = session
-    } catch {}
-    try {
-      const { exitCode, stdout, stderr } = await $.process.run([CCM, 'status', '--quota', '--here'], {
-        env,
-        timeoutMs: 120_000,
-      })
-      const text = (stdout.trim() ? stdout : stderr).replace(/^\\n+|\\s+$/g, '')
-      return { text: text || `ccm status ended with code ${exitCode}`, isTextDisplayOnly: true }
-    } catch (error) {
-      return { text: `ccm did not run: ${String(error)}`, isTextDisplayOnly: true }
+    const env = await childEnv($, e.presentation.isColorless === true)
+    const last = await read($, view)
+    const rows = paneRows(last.report)
+    const opened = await openPane($, rows)
+    if (!opened.isPlaced) {
+      await $.ui.close({ id: PANE })
+      return textStatus($, env)
     }
+    await update($, view, (old): CcmView => ({ phase: 'checking', report: old.report }))
+    void check($, env, rows)
+    return {}
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text } = $.ui.resolve(e)
+    const state = await read($, view)
+    const report = state.report
+    const status =
+      state.phase === 'checking' ? <Text color="claude">Checking every account…</Text>
+      : state.phase === 'failed' ? <Text color="error">{state.error ?? 'ccm failed'}</Text>
+      : <Text dimColor>Esc to close</Text>
+    if (!report) {
+      return (
+        <Box flexDirection="column">
+          <Text bold>ccm accounts</Text>
+          <Box marginTop={1}>{status}</Box>
+        </Box>
+      )
+    }
+    const accounts = report.accounts
+    const nameWidth = Math.max(...accounts.map(account => account.name.length))
+    const emailWidth = Math.max(...accounts.map(account => (account.email ?? '—').length))
+    const badgeWidth = Math.max(...accounts.map(account => account.badge.length))
+    const indent = 2 + nameWidth + 3
+    const hereWidth = accounts.some(account => account.here) ? 17 : 0
+    // A narrow dock gets one column per account instead of a row each.
+    const isWide = e.props.bodyColumns >= Math.max(indent + emailWidth + 3 + badgeWidth + hereWidth, indent + 50)
+    // One row of plain Texts: a fragment would stack its children in a column.
+    const meter = (window: CcmWindow) => {
+      const share = window.used
+      const full = share === null ? 0 : filled(share)
+      return (
+        <Box flexDirection="row" width={25}>
+          <Text>{`${window.label} `}</Text>
+          {full > 0 && <Text color={TONE[window.level]}>{'█'.repeat(full)}</Text>}
+          {full < 10 && <Text dimColor>{'░'.repeat(10 - full)}</Text>}
+          <Text dimColor={share === null}>{(share === null ? '–' : `${Math.round(share * 100)}%`).padStart(7)}</Text>
+        </Box>
+      )
+    }
+    const block = (account: CcmAccount) => {
+      const left = isWide ? indent : 2
+      const age = account.age && account.age !== 'just now' ? account.age : null
+      return (
+        <Box flexDirection="column" marginBottom={1}>
+          <Box flexDirection="row">
+            <Box width={2}>
+              <Text color="claude" bold>{account.next ? '▸' : ' '}</Text>
+            </Box>
+            <Box width={isWide ? nameWidth + 3 : account.name.length + 3}>
+              <Text bold>{account.name}</Text>
+            </Box>
+            {isWide && (
+              <Box width={emailWidth + 3}>
+                <Text dimColor={!account.signedIn}>{account.email ?? '—'}</Text>
+              </Box>
+            )}
+            <Text color={TONE[account.tone]}>{account.badge}</Text>
+            {account.here && <Text color="claude">{'   ← this session'}</Text>}
+          </Box>
+          {!isWide && (
+            <Box marginLeft={2}>
+              <Text dimColor wrap="truncate-end">{account.email ?? '—'}</Text>
+            </Box>
+          )}
+          {account.windows.length > 0 && (
+            <Box flexDirection={isWide ? 'row' : 'column'} marginLeft={left}>
+              {account.windows.map(meter)}
+              {age && <Text dimColor>{age}</Text>}
+            </Box>
+          )}
+          {account.notes.map(note => (
+            <Box marginLeft={left}>
+              <Text dimColor>{note}</Text>
+            </Box>
+          ))}
+        </Box>
+      )
+    }
+    return (
+      <Box flexDirection="column">
+        <Text bold>ccm accounts</Text>
+        <Text dimColor>{`${report.version} · switches at ${Math.round(report.switchAt * 100)}% of the 5h or 7d window`}</Text>
+        <Box flexDirection="column" marginTop={1}>
+          {accounts.map(block)}
+        </Box>
+        <Text dimColor>{`▸ the next ccm starts on ${report.next}`}</Text>
+        <Text dimColor>{report.daemon ? `background tasks run on ${report.daemon}` : 'no background tasks running'}</Text>
+        {report.warnings.map(warning => (
+          <Text color="warning">{`! ${warning}`}</Text>
+        ))}
+        {report.update && <Text color="claude">{`↑ ccm ${report.update} is available: ccm update`}</Text>}
+        <Box marginTop={1}>{status}</Box>
+      </Box>
+    )
   })
 }
 """
+
+PLUGIN_TYPES = """export type CcmTone = 'ok' | 'warn' | 'err' | 'dim'
+export type CcmWindow = { label: string; used: number | null; level: CcmTone }
+export type CcmAccount = {
+  name: string
+  email: string | null
+  signedIn: boolean
+  badge: string
+  tone: CcmTone
+  here: boolean
+  next: boolean
+  windows: CcmWindow[]
+  age: string | null
+  notes: string[]
+}
+export type CcmReport = {
+  version: string
+  switchAt: number
+  quota: boolean
+  accounts: CcmAccount[]
+  next: string
+  daemon: string | null
+  warnings: string[]
+  update: string | null
+}
+export type CcmView = { phase: 'idle' | 'checking' | 'ready' | 'failed'; report?: CcmReport; error?: string }
+
+declare module 'claude-code' {
+  interface PluginState {
+    ccm: { view: Shaped<CcmView> }
+  }
+}
+"""
+# Files earlier versions wrote that the plugin no longer has.
+PLUGIN_OBSOLETE = ("hooks/register.ts",)
 
 
 def plugin_dir():
@@ -2374,11 +2598,13 @@ def plugin_dir():
 
 def plugin_files():
     manifest = {"name": PLUGIN_NAME, "version": VERSION, "author": {"name": "ccm"},
-                "description": f"The /ccm command of {PLUGIN_MARK}: every account and its usage"}
+                "description": f"The /ccm command of {PLUGIN_MARK}: every account and its usage",
+                "types": "./types/index.d.ts"}
     return {
         ".claude-plugin/plugin.json": json.dumps(manifest, indent=2) + "\n",
-        "hooks/hooks.json": '{ "modules": ["./register.ts"] }\n',
-        "hooks/register.ts": PLUGIN_MODULE.replace("__CCM__", json.dumps(str(bin_dir() / "ccm"))),
+        "hooks/hooks.json": '{ "modules": ["./register.tsx"] }\n',
+        "hooks/register.tsx": PLUGIN_MODULE.replace("__CCM__", json.dumps(str(bin_dir() / "ccm"))),
+        "types/index.d.ts": PLUGIN_TYPES,
     }
 
 
@@ -2403,6 +2629,10 @@ def install_plugin():
         if not same:
             # Claude Code reloads the plugin on every change: write only what differs.
             write_text_atomic(path, text, 0o644)
+            changed = True
+    for relative in PLUGIN_OBSOLETE:
+        with contextlib.suppress(FileNotFoundError):
+            (root / relative).unlink()
             changed = True
     return changed
 
