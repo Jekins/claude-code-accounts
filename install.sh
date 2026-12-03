@@ -19,22 +19,22 @@ fail() {
 }
 
 if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; then
-  fail "Нужен Python 3.8 или новее." "На Mac он ставится командой: xcode-select --install"
+  fail "Python 3.8 or newer is needed." "On a Mac, install it with: xcode-select --install"
 fi
 if [ -z "${CCM_CLAUDE_BIN:-}" ] && ! command -v claude >/dev/null 2>&1; then
-  fail "Сначала установите Claude Code." "Как установить: https://code.claude.com/docs/en/setup"
+  fail "Install Claude Code first." "How to install it: https://code.claude.com/docs/en/setup"
 fi
 
-printf '\n  %s↓%s %sСкачиваю ccm…%s' "$accent" "$reset" "$dim" "$reset"
+printf '\n  %s↓%s %sDownloading ccm…%s' "$accent" "$reset" "$dim" "$reset"
 mkdir -p "$bin"
 if ! curl -fsSL "$url" -o "$bin/.ccm.download"; then
   rm -f "$bin/.ccm.download"
-  fail "Не удалось скачать ccm." "Проверьте интернет и запустите команду ещё раз."
+  fail "Could not download ccm." "Check your internet connection and run the command again."
 fi
 chmod 755 "$bin/.ccm.download"
 mv "$bin/.ccm.download" "$bin/ccm"
 if [ -t 1 ]; then
-  printf '\r\033[2K  %s✓%s ccm скачан\n' "$ok" "$reset"
+  printf '\r\033[2K  %s✓%s ccm downloaded\n' "$ok" "$reset"
 else
   printf '\n'
 fi
