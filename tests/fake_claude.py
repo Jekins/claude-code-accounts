@@ -6,6 +6,11 @@ FAKE_LIMIT        accounts whose session stops at a usage limit
 FAKE_REJECT       accounts whose quota probe reports a rejected window
 FAKE_LOGGED_OUT   accounts that are not signed in
 FAKE_NO_TRANSCRIPT accounts whose limited session saved no transcript
+FAKE_UTIL         account=share pairs: the 5h window use the quota probe reports
+FAKE_OVERAGE      accounts whose quota probe reports paid extra usage in use
+
+Background-session commands (daemon, stop, --bg) append to <FAKE_LOG>.bg; a fake daemon
+keeps its pid and account in <FAKE_LOG>.daemon.
 """
 import json
 import os
@@ -13,6 +18,7 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 HELP = """Usage: claude [options] [command] [prompt]
 
@@ -41,8 +47,60 @@ def listed(var):
     return account in os.environ.get(var, "").split(",")
 
 
+BG_LOG = Path(os.environ.get("FAKE_LOG", "/dev/null") + ".bg")
+DAEMON = Path(os.environ.get("FAKE_LOG", "/dev/null") + ".daemon")
+
+
+def bg_log(**entry):
+    with open(BG_LOG, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def running_daemon():
+    try:
+        state = json.loads(DAEMON.read_text())
+        os.kill(state["pid"], 0)
+        return state
+    except (OSError, ValueError, KeyError):
+        return None
+
+
 if args[:1] == ["--help"]:
     print(HELP)
+    sys.exit(0)
+
+if args[:2] == ["daemon", "status"]:
+    state = running_daemon()
+    print(f"pid:     {state['pid']}" if state else "no daemon running")
+    sys.exit(0)
+
+if args[:2] == ["daemon", "stop"]:
+    bg_log(cmd="daemon stop", args=args[2:])
+    state = running_daemon()
+    if state:
+        os.kill(state["pid"], signal.SIGTERM)
+    DAEMON.unlink(missing_ok=True)
+    sys.exit(0)
+
+if args[:2] == ["daemon", "run"]:
+    token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
+    bg_log(cmd="daemon run", account=os.environ.get("CCM_DAEMON_ACCOUNT"), token=token,
+           child_session="CLAUDE_CODE_CHILD_SESSION" in os.environ)
+    DAEMON.write_text(json.dumps({"pid": os.getpid()}))
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    time.sleep(120)
+    sys.exit(0)
+
+if args[:1] == ["stop"]:
+    bg_log(cmd="stop", job=args[1])
+    sys.exit(0)
+
+if args[:1] == ["--bg"]:
+    bg_log(cmd="bg", args=args[1:], cwd=os.getcwd(), daemon=(running_daemon() or {}).get("pid"))
+    sys.exit(0)
+
+if args[:1] == ["setup-token"]:
+    print("Your OAuth token: sk-ant-oat01-... (printed here)")
     sys.exit(0)
 
 if args[:2] == ["auth", "status"]:
@@ -55,14 +113,17 @@ if args[:2] == ["auth", "status"]:
 
 if "-p" in args:
     status = "rejected" if listed("FAKE_REJECT") else "allowed"
+    used = dict(p.split("=") for p in os.environ.get("FAKE_UTIL", "").split(",") if "=" in p)
     reset = int(time.time()) + 3600
     print(json.dumps({"type": "system", "subtype": "init"}))
     print(json.dumps({"type": "rate_limit_event", "rate_limit_info": {
         "status": status,
         "resetsAt": reset,
-        "overageStatus": "rejected",
+        "overageStatus": "allowed",
+        "isUsingOverage": listed("FAKE_OVERAGE"),
         "unifiedWindows": {
-            "five_hour": {"status": status, "resetsAt": reset, "utilization": 1.0 if status == "rejected" else 0.25},
+            "five_hour": {"status": status, "resetsAt": reset,
+                          "utilization": 1.0 if status == "rejected" else float(used.get(account, 0.25))},
             "seven_day": {"status": "allowed", "resetsAt": reset + 86400, "utilization": 0.5},
         },
     }}))

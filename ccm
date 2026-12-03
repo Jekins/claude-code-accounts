@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """ccm - Claude Code on several subscription accounts.
 
-Run `ccm` instead of `claude`. When the account in use hits its usage limit,
+Run `ccm` instead of `claude`. When the account in use reaches its usage limit,
 ccm closes Claude Code and resumes the same session on the next account that
-still has quota. Setup and commands: `ccm help`.
+still has quota. Background sessions (claude --bg) move the same way: ccm
+restarts the background-session daemon on the next account and resumes them.
+Setup and commands: `ccm help`.
 """
 from __future__ import annotations
 
 import contextlib
+import fcntl
+import getpass
 import json
 import os
 import re
@@ -22,9 +26,22 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 MAIN = "main"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+TOKEN_RE = re.compile(r"^sk-ant-oat01-[A-Za-z0-9_-]{20,}$")
+# Hook events ccm listens to, with their matcher.
+HOOK_EVENTS = {"StopFailure": "rate_limit", "PostToolUse": None}
+
+# Variables Claude Code sets for one session's hooks and tools. A daemon or a claude that ccm
+# starts from a hook must not inherit them: CLAUDE_CODE_CHILD_SESSION, for one, turns off
+# transcript saving.
+SESSION_VARS = {
+    "CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_JOB_DIR", "CLAUDE_PROJECT_DIR", "CLAUDE_ENV_FILE",
+    "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_HOST_SHORT_TEMP_DIRS", "CLAUDE_CODE_SSE_PORT",
+    "CLAUDE_CODE_OAUTH_TOKEN", "CCM_WRAPPER_PID", "CCM_ACCOUNT", "CCM_DAEMON_ACCOUNT",
+}
+SESSION_PREFIXES = ("CLAUDE_BG_", "CLAUDE_CODE_CHILD_", "CLAUDE_CODE_MESSAGING_", "CLAUDE_CODE_SESSION_")
 
 # Entries of the main config dir that every account reaches through a symlink:
 # settings, plugins, memory and session history stay one set for all accounts.
@@ -75,13 +92,14 @@ FALLBACK_ARITY = {
 HELP_LINE = re.compile(r"^  (-[-\w]*(?:, -[-\w]+)*)(?: ([<\[][^>\]]*[>\]]))?(?: {2,}|$)")
 
 DEFAULT_RESUME_PROMPT = (
-    "Continue from where you stopped. The previous turn was cut off by a usage limit "
+    "Continue from where you stopped. The previous turn was stopped at the account's usage limit "
     "and this session has moved to another account."
 )
+# The probe runs every few minutes, so it sends a one-line system prompt and no tools (~900 tokens).
 PROBE_ARGS = [
-    "-p", "Reply with: ok", "--model", "haiku", "--output-format", "stream-json", "--verbose",
-    "--max-turns", "1", "--no-session-persistence", "--setting-sources", "project",
-    "--strict-mcp-config", "--disable-slash-commands",
+    "-p", "Reply with: ok", "--model", "haiku", "--system-prompt", "Reply with: ok",
+    "--output-format", "stream-json", "--verbose", "--max-turns", "1", "--no-session-persistence",
+    "--setting-sources", "project", "--strict-mcp-config", "--disable-slash-commands", "--tools", "",
 ]
 OK_STATUSES = (None, "allowed", "allowed_warning")
 SHORT_COOLDOWN = 10 * 60
@@ -98,6 +116,11 @@ def die(msg):
 
 def say(msg):
     print(f"[ccm] {msg}", file=sys.stderr, flush=True)
+
+
+def log(msg):
+    # Detached commands write their stderr to state/ccm.log.
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}", file=sys.stderr, flush=True)
 
 
 def env_float(name, default):
@@ -117,6 +140,15 @@ def cooldown():
 
 def resume_prompt():
     return os.environ.get("CCM_RESUME_PROMPT") or DEFAULT_RESUME_PROMPT
+
+
+def switch_at():
+    """Share of a 5h or 7d window at which ccm moves on, before the account turns to paid extra usage."""
+    return min(max(env_float("CCM_SWITCH_AT", 97.0), 1.0), 100.0) / 100
+
+
+def check_every():
+    return env_float("CCM_CHECK_SEC", 120.0)
 
 
 # ---------------------------------------------------------------- paths
@@ -144,6 +176,30 @@ def marks_dir():
 
 def run_dir():
     return state_dir() / "run"
+
+
+def checks_dir():
+    return state_dir() / "checks"
+
+
+def bg_dir():
+    return state_dir() / "bg"
+
+
+def queue_dir():
+    return bg_dir() / "queue"
+
+
+def daemon_state_path():
+    return bg_dir() / "daemon.json"
+
+
+def log_path():
+    return state_dir() / "ccm.log"
+
+
+def tokens_dir():
+    return ccm_home() / "tokens"
 
 
 def bin_dir():
@@ -212,10 +268,16 @@ def require_account(name):
     return name
 
 
+def clean_env():
+    """This process's environment without the variables of the Claude Code session it may run in."""
+    return {
+        k: v for k, v in os.environ.items()
+        if k not in SESSION_VARS and not k.startswith(SESSION_PREFIXES)
+    }
+
+
 def account_env(name):
-    env = dict(os.environ)
-    for key in ("CCM_WRAPPER_PID", "CCM_ACCOUNT"):
-        env.pop(key, None)
+    env = clean_env()
     directory, explicit = main_location()
     env["CCM_MAIN_DIR"] = str(directory)
     env["CCM_MAIN_EXPLICIT"] = "1" if explicit else "0"
@@ -309,6 +371,29 @@ def set_mark(name, until, reason, source):
 
 def run_file(wrapper_pid):
     return run_dir() / f"{wrapper_pid}.json"
+
+
+def token_path(name):
+    return tokens_dir() / name
+
+
+def read_token(name):
+    try:
+        value = token_path(name).read_text().strip()
+    except OSError:
+        return None
+    return value if TOKEN_RE.match(value) else None
+
+
+def save_token(name, value):
+    tokens_dir().mkdir(parents=True, exist_ok=True)
+    os.chmod(tokens_dir(), 0o700)
+    write_text_atomic(token_path(name), value + "\n", 0o600)
+
+
+def bg_pool():
+    """Accounts the background-session daemon can run on: main with its usual login, others with a token."""
+    return [MAIN] + [n for n in list_accounts()[1:] if read_token(n)]
 
 
 # ---------------------------------------------------------------- account dirs
@@ -472,30 +557,43 @@ def is_ccm_hook(hook):
 
 def strip_ccm_hooks(data):
     hooks = data.get("hooks")
-    if not isinstance(hooks, dict) or not isinstance(hooks.get("StopFailure"), list):
+    if not isinstance(hooks, dict):
         return
-    groups = []
-    for group in hooks["StopFailure"]:
-        if isinstance(group, dict) and isinstance(group.get("hooks"), list):
-            kept = [h for h in group["hooks"] if not is_ccm_hook(h)]
-            if not kept:
-                continue
-            group = dict(group, hooks=kept)
-        groups.append(group)
-    if groups:
-        hooks["StopFailure"] = groups
-    else:
-        hooks.pop("StopFailure")
+    for event in HOOK_EVENTS:
+        if not isinstance(hooks.get(event), list):
+            continue
+        groups = []
+        for group in hooks[event]:
+            if isinstance(group, dict) and isinstance(group.get("hooks"), list):
+                kept = [h for h in group["hooks"] if not is_ccm_hook(h)]
+                if not kept:
+                    continue
+                group = dict(group, hooks=kept)
+            groups.append(group)
+        if groups:
+            hooks[event] = groups
+        else:
+            hooks.pop(event)
     if not hooks:
         data.pop("hooks")
 
 
+def add_ccm_hooks(data, command):
+    for event, matcher in HOOK_EVENTS.items():
+        group = {"hooks": [{"type": "command", "command": command, "timeout": 10}]}
+        if matcher:
+            group = {"matcher": matcher, **group}
+        data.setdefault("hooks", {}).setdefault(event, []).append(group)
+
+
 def has_ccm_hook(data):
     hooks = data.get("hooks") if isinstance(data, dict) else None
-    groups = hooks.get("StopFailure") if isinstance(hooks, dict) else None
-    return any(
-        isinstance(g, dict) and any(is_ccm_hook(h) for h in g.get("hooks") or [])
-        for g in groups or []
+    if not isinstance(hooks, dict):
+        return False
+    return all(
+        any(isinstance(g, dict) and any(is_ccm_hook(h) for h in g.get("hooks") or [])
+            for g in hooks.get(event) or [])
+        for event in HOOK_EVENTS
     )
 
 
@@ -551,20 +649,29 @@ def _epoch(value):
     return value / 1000 if value > 1e12 else value
 
 
-def limit_until(info):
-    """When every rejected window has reset, or None when nothing is rejected."""
+def exhausted_until(info, threshold=None):
+    """When the account has quota again, or None while its 5h and 7d windows are below the switch point.
+
+    A seat window counts as used up at the switch point, before it is full, because past
+    it the account either stops or bills paid extra usage, and ccm relies on neither.
+    """
+    threshold = switch_at() if threshold is None else threshold
     resets = []
     windows = info.get("unifiedWindows")
-    if isinstance(windows, dict):
-        for window in windows.values():
-            if isinstance(window, dict) and window.get("status") not in OK_STATUSES:
-                reset = _epoch(window.get("resetsAt"))
-                if reset:
-                    resets.append(reset)
-    if not resets and info.get("status") not in OK_STATUSES:
+    for key, window in (windows.items() if isinstance(windows, dict) else ()):
+        if not isinstance(window, dict) or "overage" in key:
+            continue
+        try:
+            used = float(window.get("utilization"))
+        except (TypeError, ValueError):
+            used = None
+        if window.get("status") not in OK_STATUSES or (used is not None and used >= threshold):
+            reset = _epoch(window.get("resetsAt"))
+            if reset:
+                resets.append(reset)
+    if not resets and (info.get("status") not in OK_STATUSES or info.get("isUsingOverage") is True):
         reset = _epoch(info.get("resetsAt"))
-        if reset:
-            resets.append(reset)
+        resets.append(reset if reset and info.get("isUsingOverage") is not True else time.time() + SHORT_COOLDOWN)
     return max(resets) if resets else None
 
 
@@ -572,7 +679,7 @@ def refine_mark(name, reason, claude):
     info = probe(name, claude)
     if info is None:
         return
-    until = limit_until(info)
+    until = exhausted_until(info)
     set_mark(name, until or time.time() + SHORT_COOLDOWN, reason, "probe")
 
 
@@ -900,20 +1007,54 @@ def cmd_run(args):
 
 # ---------------------------------------------------------------- commands
 
-def cmd_hook(_argv):
-    """StopFailure hook: tells the wrapper that its Claude Code stopped at a usage limit."""
-    wrapper = os.environ.get("CCM_WRAPPER_PID")
-    account = os.environ.get("CCM_ACCOUNT")
-    if not wrapper or not account or not wrapper.isdigit():
-        return 0
-    try:
-        payload = json.load(sys.stdin)
-    except ValueError:
-        return 0
-    if not isinstance(payload, dict) or payload.get("error") != "rate_limit":
-        return 0
-    if not fired_by_wrapped_claude(int(wrapper)):
-        return 0
+def hook_session(payload):
+    """('wrapper', account) for a session ccm runs, ('bg', account) for a background session
+    of the main config dir, or None for any other session."""
+    job_dir = os.environ.get("CLAUDE_JOB_DIR")
+    session_id = str(payload.get("session_id") or "")
+    # A claude started from a background session's Bash tool inherits CLAUDE_JOB_DIR; the
+    # job id, the first 8 characters of the session id, tells the session itself apart.
+    if job_dir and len(session_id) >= 8 and Path(job_dir).name == session_id[:8]:
+        config = os.environ.get("CLAUDE_CONFIG_DIR")
+        if config and _inside(config, accounts_dir()):
+            return None
+        # The daemon ccm starts passes CCM_DAEMON_ACCOUNT to the sessions it spawns; a daemon
+        # Claude Code started by itself runs on the main login.
+        account = os.environ.get("CCM_DAEMON_ACCOUNT") or MAIN
+        return ("bg", account) if NAME_RE.match(account) else None
+    wrapper = os.environ.get("CCM_WRAPPER_PID", "")
+    account = os.environ.get("CCM_ACCOUNT", "")
+    if wrapper.isdigit() and NAME_RE.match(account):
+        return "wrapper", account
+    return None
+
+
+def spawn_ccm(*args):
+    """Runs `ccm ARGS` detached, logging to state/ccm.log, so the hook returns at once."""
+    path = log_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        if path.stat().st_size > 1_000_000:
+            os.replace(str(path), str(path) + ".1")
+    with open(path, "a") as out:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve())] + list(args), stdin=subprocess.DEVNULL,
+            stdout=out, stderr=out, start_new_session=True, cwd=str(state_dir()),
+        )
+
+
+def check_soon(name):
+    """Starts a quota check of `name` unless one ran in the last CCM_CHECK_SEC seconds."""
+    stamp = checks_dir() / name
+    with contextlib.suppress(OSError):
+        if time.time() - stamp.stat().st_mtime < check_every():
+            return
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.touch()
+    spawn_ccm("check", name)
+
+
+def record_for_wrapper(wrapper, account, payload):
     record = {
         "account": account,
         "session_id": payload.get("session_id"),
@@ -927,10 +1068,237 @@ def cmd_hook(_argv):
     try:
         fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
-        return 0
+        return
     with os.fdopen(fd, "w") as f:
         json.dump(record, f)
+
+
+def queue_bg_session(account, payload):
+    session_id = str(payload["session_id"])
+    write_json(queue_dir() / f"{session_id}.json", {
+        "account": account,
+        "session_id": session_id,
+        "job": Path(os.environ["CLAUDE_JOB_DIR"]).name,
+        "cwd": payload.get("cwd") or os.getcwd(),
+        "time": time.time(),
+    })
+    spawn_ccm("rotate")
+
+
+def cmd_hook(_argv):
+    """Hook for StopFailure (a turn stopped at a usage limit) and PostToolUse (between tool calls:
+    stops the turn when the account is used up, and now and then starts a quota check)."""
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        return 0
+    if not isinstance(payload, dict):
+        return 0
+    event = payload.get("hook_event_name")
+    hit_limit = event == "StopFailure" and payload.get("error") == "rate_limit"
+    if not hit_limit and event != "PostToolUse":
+        return 0
+    found = hook_session(payload)
+    if found is None:
+        return 0
+    kind, account = found
+    if not hit_limit and limited_until(account) is None:
+        check_soon(account)
+        return 0
+    if kind == "wrapper":
+        wrapper = int(os.environ["CCM_WRAPPER_PID"])
+        if not fired_by_wrapped_claude(wrapper):
+            return 0
+        record_for_wrapper(wrapper, account, payload)
+    else:
+        if hit_limit:
+            set_mark(account, time.time() + cooldown(),
+                     str(payload.get("last_assistant_message") or "usage limit")[:300], "hook")
+        queue_bg_session(account, payload)
+    if not hit_limit:
+        print(json.dumps({
+            "continue": False,
+            "stopReason": f"ccm: account {account} is at its usage limit; this session moves to another account",
+        }))
     return 0
+
+
+def cmd_check(argv):
+    """Internal: asks one account for its quota and marks it used up at the switch point."""
+    if len(argv) != 1 or not NAME_RE.match(argv[0]):
+        return 2
+    name = argv[0]
+    info = probe(name, claude_bin())
+    if info is None:
+        log(f"check {name}: no answer")
+        return 1
+    until = exhausted_until(info)
+    if until:
+        set_mark(name, until, f"quota check: {quota_text(info)}", "check")
+        log(f"check {name}: used up ({quota_text(info)}); free at {fmt_time(until)}")
+    return 0
+
+
+# ---------------------------------------------------------------- background sessions
+
+def daemon_pid(claude, env):
+    try:
+        out = subprocess.run(
+            [claude, "daemon", "status"], env=env, capture_output=True, text=True, timeout=30,
+            stdin=subprocess.DEVNULL,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"^pid:\s*(\d+)", out, re.M)
+    return int(match.group(1)) if match else None
+
+
+def daemon_account(claude, env):
+    """The account the running daemon was started on by ccm, main for one started otherwise, None when none runs."""
+    pid = daemon_pid(claude, env)
+    if pid is None:
+        return None
+    state = read_json(daemon_state_path(), {}) or {}
+    return state.get("account") if state.get("pid") == pid else MAIN
+
+
+def start_daemon(claude, name):
+    """Restarts the background-session daemon on `name`. Running sessions keep their account;
+    sessions the new daemon spawns, resumed ones included, run on `name`."""
+    client = account_env(MAIN)
+    env = dict(client, CCM_DAEMON_ACCOUNT=name)
+    if name != MAIN:
+        token = read_token(name)
+        if not token:
+            return False
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    config = main_dir()
+    command = [claude, "daemon", "run", "--json-path", str(config / "daemon.json"),
+               "--log-file", str(config / "daemon.log"), "--origin", "transient"]
+    for _ in range(3):
+        subprocess.run([claude, "daemon", "stop", "--any", "--keep-workers"], env=client,
+                       capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+        proc = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True, cwd=str(Path.home()))
+        deadline = time.time() + 20
+        while time.time() < deadline and proc.poll() is None:
+            # A client may start its own daemon in the gap; then this one cannot take the socket.
+            if daemon_pid(claude, client) == proc.pid:
+                write_json(daemon_state_path(), {"account": name, "pid": proc.pid, "since": time.time()})
+                return True
+            time.sleep(0.5)
+        if proc.poll() is None:
+            proc.terminate()
+    return False
+
+
+def free_bg_account(claude, current, exclude=()):
+    """The first account after `current` that has quota by mark and by a fresh check."""
+    pool = bg_pool()
+    for name in rotation(pool, current) if current in pool else pool:
+        if name in exclude or limited_until(name) is not None:
+            continue
+        info = probe(name, claude)
+        until = exhausted_until(info) if info else None
+        if until:
+            set_mark(name, until, f"quota check: {quota_text(info)}", "check")
+            continue
+        return name
+    return None
+
+
+def daemon_on_free_account(claude):
+    """Makes sure the daemon runs on an account with quota, waiting for a reset when none has any."""
+    client = account_env(MAIN)
+    current = daemon_account(claude, client)
+    if current is not None and current in bg_pool() and limited_until(current) is None:
+        return current
+    failed = set()
+    while True:
+        name = free_bg_account(claude, current, failed)
+        if name:
+            if start_daemon(claude, name):
+                log(f"daemon restarted on {name}")
+                return name
+            log(f"could not start the daemon on {name}")
+            failed.add(name)
+            continue
+        pool = bg_pool()
+        # At least a minute, so a daemon that keeps failing to start is not retried in a busy loop.
+        until = max(min(limited_until(n) or time.time() for n in pool), time.time() + 60)
+        if os.environ.get("CCM_NO_WAIT") == "1":
+            log(f"every account ({', '.join(pool)}) is at its usage limit; sessions wait in {queue_dir()}")
+            return None
+        log(f"every account ({', '.join(pool)}) is at its usage limit; waiting until {fmt_time(until)}")
+        while time.time() < until:
+            time.sleep(min(until - time.time(), 60))
+        failed.clear()
+
+
+def move_bg_session(claude, record, account):
+    env = account_env(MAIN)
+    subprocess.run([claude, "stop", record["job"]], env=env, capture_output=True, timeout=60,
+                   stdin=subprocess.DEVNULL)
+    cwd = record.get("cwd")
+    result = subprocess.run(
+        [claude, "--bg", "--resume", record["session_id"], resume_prompt()], env=env,
+        cwd=cwd if cwd and os.path.isdir(cwd) else str(Path.home()),
+        capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
+    )
+    if result.returncode == 0:
+        log(f"session {record['job']} ({record['account']}) resumed on {account}")
+    else:
+        detail = (result.stderr or result.stdout).strip().splitlines()[-1:] or ["no output"]
+        log(f"session {record['job']}: resume failed (exit {result.returncode}): {detail[0]}")
+
+
+def load_queue():
+    items = []
+    for path in sorted(queue_dir().glob("*.json")):
+        record = read_json(path, None)
+        if isinstance(record, dict) and record.get("session_id") and record.get("job"):
+            items.append((path, record))
+        else:
+            with contextlib.suppress(OSError):
+                path.unlink()
+    return items
+
+
+def drain_queue(claude):
+    while True:
+        queued = load_queue()
+        if not queued:
+            return 0
+        for name in {r.get("account") for _, r in queued}:
+            mark = read_mark(name)
+            if mark and mark.get("source") == "hook":
+                refine_mark(name, mark.get("reason") or "usage limit", claude)
+        account = daemon_on_free_account(claude)
+        if account is None:
+            return 1
+        for path, record in queued:
+            move_bg_session(claude, record, account)
+            with contextlib.suppress(OSError):
+                path.unlink()
+
+
+def cmd_rotate(_argv):
+    """Internal: moves the queued background sessions to an account with quota."""
+    bg_dir().mkdir(parents=True, exist_ok=True)
+    claude = claude_bin()
+    with open(bg_dir() / "rotate.lock", "w") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return 0  # the rotator at work picks the new entries up
+            try:
+                code = drain_queue(claude)
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            # An entry queued while the lock was held found it taken; look once more.
+            if code or not load_queue():
+                return code
 
 
 def install_self():
@@ -962,10 +1330,7 @@ def cmd_setup(argv):
     if "hooks" in data and not isinstance(data["hooks"], dict):
         die(f"{settings_path()}: \"hooks\" must be an object")
     strip_ccm_hooks(data)
-    data.setdefault("hooks", {}).setdefault("StopFailure", []).append({
-        "matcher": "rate_limit",
-        "hooks": [{"type": "command", "command": hook_command(installed), "timeout": 10}],
-    })
+    add_ccm_hooks(data, hook_command(installed))
     # With auto-continue on, Claude Code waits for the reset and the session never stops at the limit.
     data["autoContinueAtUsageLimit"] = False
     changed = save_settings(real, data, old_text)
@@ -981,14 +1346,15 @@ def cmd_setup(argv):
 
     accounts = list_accounts()
     print(f"ccm {VERSION} installed: {installed}")
-    print(f"settings.json: {'hook added, auto-continue at usage limit turned off' if changed else 'already set'}")
+    print(f"settings.json: {'hooks added, auto-continue at usage limit turned off' if changed else 'already set'}")
     print(f"accounts: {', '.join(accounts)}" + (f"  (new: {', '.join(created)})" if created else ""))
     for name, items in conflicts.items():
         print(f"  warning: account {name} keeps its own {', '.join(items)} (not shared with main)")
     print()
     print("Next:")
-    print("  1. ccm login      - sign each new account in; use a different Claude account for each one")
-    print("  2. ccm status     - check that every account shows its own email")
+    print("  1. ccm login      - sign each new account in and make its token for background sessions;")
+    print("                      use a different Claude account for each one")
+    print("  2. ccm status     - check that every account shows its own email and has a token")
     print("  3. ccm            - start Claude Code as usual, with the same arguments as claude")
     return 0
 
@@ -999,11 +1365,13 @@ def cmd_login(argv):
     if argv and not argv[0].startswith("-"):
         names = [require_account(argv[0])]
         extra = argv[1:]
+        tokens = [n for n in names if n != MAIN]
     else:
         extra = argv
         names = [n for n in accounts if not auth_status(n, claude).get("loggedIn")]
-        if not names:
-            say("every account is already logged in")
+        tokens = [n for n in accounts[1:] if not read_token(n)]
+        if not names and not tokens:
+            say("every account is signed in and has its token")
             return cmd_status([])
     for name in names:
         prepare_account(name)
@@ -1013,8 +1381,53 @@ def cmd_login(argv):
         if code != 0:
             say(f"login for {name} failed (exit {code})")
             return code
+    for name in tokens:
+        obtain_token(name, claude)
     warn_duplicates({n: auth_status(n, claude) for n in accounts})
     return 0
+
+
+def read_secret(prompt):
+    if sys.stdin.isatty():
+        return getpass.getpass(prompt).strip()
+    print(prompt, end="", file=sys.stderr, flush=True)
+    return sys.stdin.readline().strip()
+
+
+def obtain_token(name, claude):
+    """Background sessions run on the daemon's login, and ccm can give the daemon only a long-lived
+    token: `claude setup-token` makes one for the account signed in to the browser."""
+    say(f"Account {name}: background sessions need a long-lived token of this account. The browser "
+        "opens once more: sign in as the same account, in a private window if needed.")
+    code = subprocess.call([claude, "setup-token"], env=account_env(name))
+    if code != 0:
+        say(f"token for {name}: claude setup-token failed (exit {code}). Try again: ccm token {name}")
+        return False
+    token = read_secret(f"Paste the token it printed for account {name} (input hidden; Enter skips): ")
+    if not token:
+        say(f"skipped: background sessions will not move to {name}. Later: ccm token {name}")
+        return False
+    if not TOKEN_RE.match(token):
+        say(f"that is not a Claude Code token (sk-ant-oat01-...); nothing saved. Try again: ccm token {name}")
+        return False
+    save_token(name, token)
+    say(f"token for {name} saved in {token_path(name)}")
+    return True
+
+
+def cmd_token(argv):
+    names = [a for a in argv if a != "--remove"]
+    if len(names) != 1:
+        die("usage: ccm token NAME [--remove]")
+    name = require_account(names[0])
+    if name == MAIN:
+        die("main needs no token: background sessions use your usual login on it")
+    if "--remove" in argv:
+        with contextlib.suppress(FileNotFoundError):
+            token_path(name).unlink()
+        say(f"token for {name} removed")
+        return 0
+    return 0 if obtain_token(name, claude_bin()) else 1
 
 
 def warn_duplicates(statuses):
@@ -1053,27 +1466,29 @@ def cmd_status(argv):
     if with_quota:
         quotas = _parallel([n for n in accounts if (statuses.get(n) or {}).get("loggedIn")],
                            lambda n: probe(n, claude))
-    rows = [("", "ACCOUNT", "SIGNED IN AS", "LIMIT") + (("QUOTA",) if with_quota else ())]
-    overage = []
+    rows = [("", "ACCOUNT", "SIGNED IN AS", "BACKGROUND", "LIMIT") + (("QUOTA",) if with_quota else ())]
     for name in accounts:
         status = statuses.get(name) or {}
         if status.get("loggedIn"):
             who = f"{status.get('email') or '?'} ({status.get('subscriptionType') or '?'})"
         else:
             who = "not logged in"
+        background = "usual login" if name == MAIN else ("token" if read_token(name) else "no token")
         until = limited_until(name)
         limit = f"reached, free at {fmt_time(until)}" if until else "-"
-        row = ("*" if name == current else "", name, who, limit)
+        row = ("*" if name == current else "", name, who, background, limit)
         if with_quota:
-            info = quotas.get(name)
-            row += (quota_text(info),)
-            if info and info.get("overageStatus") in ("allowed", "allowed_warning"):
-                overage.append(name)
+            row += (quota_text(quotas.get(name)),)
         rows.append(row)
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     for row in rows:
         print("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip())
     print("\n* = the account the next `ccm` starts on")
+    daemon = daemon_account(claude, account_env(MAIN))
+    waiting = len(load_queue())
+    print(f"background sessions: {'daemon on ' + daemon if daemon else 'no daemon running'}"
+          + (f"; {waiting} waiting to move (log: {log_path()})" if waiting else ""))
+    print(f"switch point: {round(switch_at() * 100)}% of a 5h or 7d window (CCM_SWITCH_AT)")
     warn_duplicates(statuses)
     for name in accounts[1:]:
         items = link_shared(name, create=False)
@@ -1082,14 +1497,11 @@ def cmd_status(argv):
     try:
         _, data, _ = load_settings()
         if not has_ccm_hook(data):
-            say("the ccm hook is not in settings.json, so nothing switches. Run: ccm setup")
+            say("the ccm hooks are not all in settings.json, so switching may not happen. Run: ccm setup")
         elif data.get("autoContinueAtUsageLimit", True):
             say("auto-continue at usage limit is on, so Claude Code waits instead of switching. Run: ccm setup")
     except CcmError as exc:
         say(str(exc))
-    if overage:
-        say(f"extra usage is allowed for {', '.join(overage)}: at the seat limit Claude Code may go on "
-            "as paid extra usage instead of stopping, and then there is nothing to switch.")
     return 0
 
 
@@ -1155,8 +1567,9 @@ def cmd_remove(argv):
     subprocess.call([claude, "auth", "logout"], env=account_env(name),
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     remove_account_dir(account_dir(name))
-    with contextlib.suppress(FileNotFoundError):
-        mark_path(name).unlink()
+    for path in (mark_path(name), token_path(name)):
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
     write_current(read_current(list_accounts()))
     say(f"account {name} removed")
     return 0
@@ -1176,12 +1589,12 @@ def cmd_uninstall(_argv):
     real, data, old_text = load_settings()
     strip_ccm_hooks(data)
     if save_settings(real, data, old_text):
-        print(f"removed the ccm hook from {settings_path()}")
+        print(f"removed the ccm hooks from {settings_path()}")
     installed = bin_dir() / "ccm"
     if installed.is_file() and not installed.is_symlink() and "ccm - Claude Code on several" in installed.read_text():
         installed.unlink()
         print(f"removed {installed}")
-    print(f"kept: accounts and their logins in {accounts_dir()} (delete one with: ccm remove NAME),")
+    print(f"kept: accounts, their logins and tokens in {ccm_home()} (delete one with: ccm remove NAME),")
     print("      autoContinueAtUsageLimit=false in settings.json (turn back on in /config)")
     return 0
 
@@ -1189,19 +1602,24 @@ def cmd_uninstall(_argv):
 HELP = f"""ccm {VERSION} - Claude Code on several subscription accounts
 
   ccm [claude arguments]      start Claude Code; at a usage limit the session goes on on the next account
-  ccm setup [N]               install ccm, add its hook, make accounts up to N in total (main included)
-  ccm login [NAME]            sign in the accounts that are not signed in yet, or NAME
-  ccm status [--quota]        accounts, who is signed in, which hit a limit; --quota also asks each
-                              account for its 5h/7d usage (one tiny Haiku request per account)
+  ccm setup [N]               install ccm, add its hooks, make accounts up to N in total (main included)
+  ccm login [NAME]            sign in the accounts that are not signed in yet, or NAME, and make
+                              their tokens for background sessions
+  ccm token NAME [--remove]   make (or delete) the background-session token of NAME again
+  ccm status [--quota]        accounts, who is signed in, which hit a limit, where background sessions
+                              run; --quota also asks each account for its 5h/7d usage (one Haiku request)
   ccm use NAME                start the next session on NAME
   ccm as NAME [args]          run claude on NAME only, without switching (e.g. ccm as 2 auth logout)
   ccm add NAME / remove NAME  add an account with a custom name / sign it out and delete it
   ccm sync                    copy MCP servers and project settings from main to the other accounts
-  ccm uninstall               remove the hook and the installed ccm; accounts stay
+  ccm uninstall               remove the hooks and the installed ccm; accounts stay
+
+Background sessions (claude --bg) need no wrapper: when their account is used up, ccm restarts
+the background-session daemon on the next account and resumes them there.
 
 Settings, plugins, memory and session history are shared by all accounts; each account keeps
 its own login. Environment: CCM_HOME, CCM_BIN_DIR, CCM_RESUME_PROMPT, CCM_NO_WAIT=1,
-CCM_COOLDOWN_MIN, CCM_SHARE_EXTRA, CCM_CLAUDE_BIN.
+CCM_SWITCH_AT, CCM_CHECK_SEC, CCM_COOLDOWN_MIN, CCM_SHARE_EXTRA, CCM_CLAUDE_BIN.
 """
 
 
@@ -1218,7 +1636,8 @@ def cmd_version(_argv):
 COMMANDS = {
     "setup": cmd_setup, "login": cmd_login, "status": cmd_status, "use": cmd_use, "as": cmd_as,
     "add": cmd_add, "remove": cmd_remove, "sync": cmd_sync, "uninstall": cmd_uninstall,
-    "hook": cmd_hook, "help": cmd_help, "version": cmd_version,
+    "token": cmd_token, "hook": cmd_hook, "check": cmd_check, "rotate": cmd_rotate,
+    "help": cmd_help, "version": cmd_version,
 }
 
 

@@ -1,3 +1,4 @@
+import contextlib
 import importlib.machinery
 import importlib.util
 import json
@@ -61,11 +62,24 @@ class Sandbox:
         env.update(extra)
         return env
 
-    def ccm(self, *args, **extra):
+    def ccm(self, *args, stdin=None, **extra):
         return subprocess.run(
             [sys.executable, str(CCM)] + list(args), env=self.env(**extra), cwd=str(self.work),
-            capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=60,
+            **({"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}),
         )
+
+    def state(self):
+        return self.home / ".claude-accounts" / "state"
+
+    def bg_log(self):
+        path = Path(str(self.log) + ".bg")
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def stop_daemon(self):
+        with contextlib.suppress(OSError, ValueError, KeyError):
+            pid = json.loads(Path(str(self.log) + ".daemon").read_text())["pid"]
+            os.kill(pid, signal.SIGTERM)
 
     def launches(self):
         if not self.log.exists():
@@ -86,15 +100,33 @@ class Sandbox:
         self.tmp.cleanup()
 
 
+TOKEN2 = "sk-ant-oat01-" + "2" * 40
+TOKEN3 = "sk-ant-oat01-" + "3" * 40
+
+
+def wait_for(condition, timeout=30):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if condition():
+            return True
+        time.sleep(0.2)
+    return False
+
+
 class SandboxTest(unittest.TestCase):
     def setUp(self):
         self.box = Sandbox()
         self.addCleanup(self.box.close)
+        self.addCleanup(self.box.stop_daemon)
 
     def setup_accounts(self, total=3):
         result = self.box.ccm("setup", str(total))
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
+
+    def save_token(self, name, token):
+        result = self.box.ccm("token", name, stdin=token + "\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class SetupTest(SandboxTest):
@@ -121,10 +153,15 @@ class SetupTest(SandboxTest):
         self.assertEqual(settings["model"], "opus")
         self.assertFalse(settings["autoContinueAtUsageLimit"])
         self.assertEqual(settings["hooks"]["Stop"][0]["hooks"][0]["command"], "echo other")
+        command = f"{self.box.bin / 'ccm'} hook"
         groups = settings["hooks"]["StopFailure"]
         self.assertEqual(len(groups), 1)
         self.assertEqual(groups[0]["matcher"], "rate_limit")
-        self.assertEqual(groups[0]["hooks"][0]["command"], f"{self.box.bin / 'ccm'} hook")
+        self.assertEqual(groups[0]["hooks"][0]["command"], command)
+        groups = settings["hooks"]["PostToolUse"]
+        self.assertEqual(len(groups), 1)
+        self.assertNotIn("matcher", groups[0])
+        self.assertEqual(groups[0]["hooks"][0]["command"], command)
         backups = list((self.box.home / ".claude").glob("settings.json.bak-ccm-*"))
         self.assertEqual(len(backups), 1)
 
@@ -134,6 +171,7 @@ class SetupTest(SandboxTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         settings = self.box.settings()
         self.assertNotIn("StopFailure", settings["hooks"])
+        self.assertNotIn("PostToolUse", settings["hooks"])
         self.assertEqual(settings["hooks"]["Stop"][0]["hooks"][0]["command"], "echo other")
         self.assertFalse((self.box.bin / "ccm").exists())
         self.assertTrue(self.box.account("2").is_dir())
@@ -233,10 +271,12 @@ class SwitchTest(SandboxTest):
         self.assertIn("2@example.com (team)", result.stdout)
         self.assertIn("reached, free at", result.stdout)
         self.assertIn("5h 25%", result.stdout)
+        self.assertIn("no token", result.stdout)
+        self.assertIn("background sessions: no daemon running", result.stdout)
 
 
 class HookTest(SandboxTest):
-    PAYLOAD = json.dumps({"session_id": "s1", "error": "rate_limit"})
+    PAYLOAD = json.dumps({"hook_event_name": "StopFailure", "session_id": "s1", "error": "rate_limit"})
 
     def run_dir(self):
         return self.box.home / ".claude-accounts" / "state" / "run"
@@ -257,10 +297,11 @@ class HookTest(SandboxTest):
         "    subprocess.run([sys.executable, ccm, 'hook'], input=payload, text=True)\n"
     )
 
-    def fire_hook(self, depth):
-        env = self.box.env(CCM_WRAPPER_PID=str(os.getpid()), CCM_ACCOUNT="main")
-        subprocess.run([sys.executable, "-c", self.CHAIN, str(depth), str(CCM), self.PAYLOAD, self.CHAIN],
-                       env=env, check=True)
+    def fire_hook(self, depth, payload=PAYLOAD, **extra):
+        env = self.box.env(CCM_WRAPPER_PID=str(os.getpid()), CCM_ACCOUNT="main", **extra)
+        result = subprocess.run([sys.executable, "-c", self.CHAIN, str(depth), str(CCM), payload, self.CHAIN],
+                                env=env, check=True, capture_output=True, text=True)
+        self.output = result.stdout
         return self.run_dir() / f"{os.getpid()}.json"
 
     def test_recorded_when_claude_runs_the_hook_through_a_shell(self):
@@ -271,6 +312,133 @@ class HookTest(SandboxTest):
     def test_ignored_for_claude_started_inside_the_session(self):
         # wrapper -> claude -> its Bash tool shell -> nested claude -> hook
         self.assertFalse(self.fire_hook(2).exists())
+
+    TOOL_PAYLOAD = json.dumps({"hook_event_name": "PostToolUse", "session_id": "s1", "tool_name": "Bash"})
+
+    def test_tool_call_starts_quota_check_that_marks_account_at_switch_point(self):
+        self.setup_accounts(2)
+        self.assertFalse(self.fire_hook(1, self.TOOL_PAYLOAD, FAKE_UTIL="main=0.98").exists())
+        self.assertEqual(self.output, "")
+        self.assertTrue(wait_for(lambda: self.box.mark("main") is not None))
+        mark = self.box.mark("main")
+        self.assertEqual(mark["source"], "check")
+        self.assertGreater(mark["until"], time.time() + 3000)
+
+    def test_tool_call_on_used_up_account_stops_turn_and_hands_session_to_wrapper(self):
+        self.setup_accounts(2)
+        self.box.ccm("check", "main", FAKE_OVERAGE="main")
+        self.assertIsNotNone(self.box.mark("main"))
+        record = json.loads(self.fire_hook(1, self.TOOL_PAYLOAD).read_text())
+        self.assertEqual(record["session_id"], "s1")
+        self.assertFalse(json.loads(self.output)["continue"])
+
+
+class QuotaTest(SandboxTest):
+    def test_check_leaves_account_below_switch_point(self):
+        self.setup_accounts(2)
+        self.assertEqual(self.box.ccm("check", "main", FAKE_UTIL="main=0.9").returncode, 0)
+        self.assertIsNone(self.box.mark("main"))
+
+    def test_switch_point_is_configurable(self):
+        self.setup_accounts(2)
+        self.box.ccm("check", "main", FAKE_UTIL="main=0.9", CCM_SWITCH_AT="90")
+        self.assertEqual(self.box.mark("main")["source"], "check")
+
+
+class BackgroundTest(SandboxTest):
+    SESSION = "abcd1234-1111-2222-3333-444455556666"
+
+    def bg_hook(self, event, session=SESSION, job=None, **extra):
+        payload = {"hook_event_name": event, "session_id": session, "cwd": str(self.box.work)}
+        if event == "StopFailure":
+            payload["error"] = "rate_limit"
+        job_dir = self.box.home / ".claude" / "jobs" / (job or session[:8])
+        env = self.box.env(CLAUDE_JOB_DIR=str(job_dir), CLAUDE_CODE_SESSION_ID=session, CLAUDECODE="1",
+                           CLAUDE_CODE_CHILD_SESSION="1", **extra)
+        return subprocess.run([sys.executable, str(CCM), "hook"], input=json.dumps(payload), text=True,
+                              env=env, capture_output=True, timeout=30)
+
+    def resumed(self):
+        return [e for e in self.box.bg_log() if e["cmd"] == "bg"]
+
+    def queue(self):
+        path = self.box.state() / "bg" / "queue"
+        return list(path.glob("*.json")) if path.exists() else []
+
+    def setUp(self):
+        super().setUp()
+        self.setup_accounts(3)
+        self.save_token("2", TOKEN2)
+        self.save_token("3", TOKEN3)
+
+    def test_limit_restarts_daemon_on_next_account_and_resumes_session(self):
+        result = self.bg_hook("StopFailure", FAKE_REJECT="main")
+        self.assertEqual(result.stdout, "")
+        self.assertTrue(wait_for(lambda: self.resumed()), self.box.state().joinpath("ccm.log").read_text())
+        log = self.box.bg_log()
+        self.assertEqual([e["cmd"] for e in log], ["daemon stop", "daemon run", "stop", "bg"])
+        self.assertEqual(log[0]["args"], ["--any", "--keep-workers"])
+        self.assertEqual((log[1]["account"], log[1]["token"]), ("2", TOKEN2))
+        self.assertFalse(log[1]["child_session"])
+        self.assertEqual(log[2]["job"], "abcd1234")
+        self.assertEqual(log[3]["args"][:2], ["--resume", self.SESSION])
+        self.assertIn("usage limit", log[3]["args"][2])
+        self.assertEqual(log[3]["cwd"], str(self.box.work))
+        self.assertIsNotNone(log[3]["daemon"])
+        self.assertTrue(wait_for(lambda: not self.queue()))
+        self.assertIsNotNone(self.box.mark("main"))
+
+    def test_tool_call_on_used_up_account_stops_turn_and_moves_session(self):
+        self.box.ccm("check", "main", FAKE_UTIL="main=0.99")
+        result = self.bg_hook("PostToolUse", FAKE_UTIL="main=0.99")
+        self.assertFalse(json.loads(result.stdout)["continue"])
+        self.assertTrue(wait_for(lambda: self.resumed()))
+        self.assertEqual([e["account"] for e in self.box.bg_log() if e["cmd"] == "daemon run"], ["2"])
+
+    def test_session_from_old_account_moves_without_another_restart(self):
+        self.bg_hook("StopFailure", FAKE_REJECT="main")
+        self.assertTrue(wait_for(lambda: len(self.resumed()) == 1))
+        other = "ffff0000-1111-2222-3333-444455556666"
+        self.bg_hook("PostToolUse", session=other, FAKE_REJECT="main")
+        self.assertTrue(wait_for(lambda: len(self.resumed()) == 2))
+        self.assertEqual([e["cmd"] for e in self.box.bg_log()].count("daemon run"), 1)
+        self.assertEqual(self.resumed()[1]["args"][1], other)
+
+    def test_session_on_used_up_daemon_account_moves_on(self):
+        self.bg_hook("StopFailure", FAKE_REJECT="main")
+        self.assertTrue(wait_for(lambda: len(self.resumed()) == 1))
+        self.bg_hook("StopFailure", CCM_DAEMON_ACCOUNT="2", FAKE_REJECT="main,2")
+        self.assertTrue(wait_for(lambda: len(self.resumed()) == 2))
+        self.assertEqual([e["account"] for e in self.box.bg_log() if e["cmd"] == "daemon run"], ["2", "3"])
+
+    def test_every_account_used_up_keeps_session_queued(self):
+        self.bg_hook("StopFailure", FAKE_REJECT="main,2,3", CCM_NO_WAIT="1")
+        log_file = self.box.state() / "ccm.log"
+        self.assertTrue(wait_for(lambda: log_file.exists() and "every account" in log_file.read_text()))
+        self.assertEqual(len(self.queue()), 1)
+        self.assertEqual(self.resumed(), [])
+
+    def test_claude_started_inside_a_background_session_is_ignored(self):
+        result = self.bg_hook("StopFailure", session="99990000-1111-2222-3333-444455556666", job="abcd1234")
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(self.queue(), [])
+
+    def test_background_session_of_another_account_dir_is_ignored(self):
+        result = self.bg_hook("StopFailure", CLAUDE_CONFIG_DIR=str(self.box.account("2")))
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(self.queue(), [])
+
+    def test_token_is_kept_private_and_checked(self):
+        path = self.box.home / ".claude-accounts" / "tokens" / "2"
+        self.assertEqual(path.read_text().strip(), TOKEN2)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        bad = self.box.ccm("token", "3", stdin="not-a-token\n")
+        self.assertEqual(bad.returncode, 1)
+        self.assertEqual((path.parent / "3").read_text().strip(), TOKEN3)
+        self.assertEqual(self.box.ccm("token", "main").returncode, 2)
+        status = self.box.ccm("status")
+        self.assertNotIn(TOKEN2, status.stdout + status.stderr)
 
 
 class UnitTest(unittest.TestCase):
@@ -290,15 +458,24 @@ class UnitTest(unittest.TestCase):
         self.assertEqual(arity["--model"], "required")
         self.assertEqual(arity["-p"], "flag")
 
-    def test_limit_until_waits_for_every_rejected_window(self):
+    def test_exhausted_until_waits_for_every_used_up_window(self):
         info = {"status": "rejected", "unifiedWindows": {
             "five_hour": {"status": "rejected", "resetsAt": 100},
             "seven_day": {"status": "rejected", "resetsAt": 900},
             "opus": {"status": "allowed", "resetsAt": 50},
         }}
-        self.assertEqual(ccm.limit_until(info), 900)
-        self.assertIsNone(ccm.limit_until({"status": "allowed", "unifiedWindows": {}}))
-        self.assertEqual(ccm.limit_until({"status": "rejected", "resetsAt": 1796325000000}), 1796325000)
+        self.assertEqual(ccm.exhausted_until(info, 0.97), 900)
+        self.assertIsNone(ccm.exhausted_until({"status": "allowed", "unifiedWindows": {}}, 0.97))
+        self.assertEqual(ccm.exhausted_until({"status": "rejected", "resetsAt": 1796325000000}, 0.97), 1796325000)
+
+    def test_exhausted_until_stops_at_switch_point_and_on_extra_usage(self):
+        windows = {"five_hour": {"status": "allowed", "utilization": 0.97, "resetsAt": 500},
+                   "seven_day": {"status": "allowed", "utilization": 0.4, "resetsAt": 9000},
+                   "overage": {"status": "rejected", "utilization": 1.0, "resetsAt": 99999}}
+        self.assertEqual(ccm.exhausted_until({"status": "allowed", "unifiedWindows": windows}, 0.97), 500)
+        self.assertIsNone(ccm.exhausted_until({"status": "allowed", "unifiedWindows": windows}, 0.98))
+        until = ccm.exhausted_until({"status": "allowed", "isUsingOverage": True, "resetsAt": 99999}, 0.97)
+        self.assertLess(until, time.time() + ccm.SHORT_COOLDOWN + 5)
 
     def test_rotation_puts_current_last(self):
         self.assertEqual(ccm.rotation(["main", "2", "3"], "2"), ["3", "main", "2"])
