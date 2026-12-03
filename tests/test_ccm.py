@@ -464,8 +464,9 @@ class WizardTest(SandboxTest):
         return json.loads(path.read_text())["logins"] if path.exists() else {}
 
     def test_walks_through_every_account_and_explains_usage(self):
-        # Enter to start, Enter to install, the count, then Enter before each browser: login and token.
-        result = self.wizard("\n\n3\n" + "\n\n" * 2, FAKE_LOGGED_OUT="2,3")
+        # Enter to start, Enter to install, yes to the usage line, the count, then Enter before each
+        # browser: login and token.
+        result = self.wizard("\n\n\n3\n" + "\n\n" * 2, FAKE_LOGGED_OUT="2,3")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.token("2"), self.token("3")), (fake_token("2"), fake_token("3")))
         self.assertEqual(self.logins(), {"2": 1, "3": 1})
@@ -473,9 +474,10 @@ class WizardTest(SandboxTest):
                      "✓ Signed in: 2@example.com", "✓ Signed in: 3@example.com", "Done!", "How to use"):
             self.assertIn(text, result.stdout)
         self.assertTrue(ccm.has_ccm_hook(self.box.settings()))
+        self.assertTrue(ccm.is_ccm_statusline(self.box.settings().get("statusLine")))
 
     def test_rerun_skips_accounts_that_are_ready(self):
-        self.wizard("\n\n3\n" + "\n\n" * 2, FAKE_LOGGED_OUT="2,3")
+        self.wizard("\n\n\n3\n" + "\n\n" * 2, FAKE_LOGGED_OUT="2,3")
         result = self.wizard("\n\n\n", FAKE_LOGGED_OUT="2,3")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.logins(), {"2": 1, "3": 1})
@@ -483,19 +485,19 @@ class WizardTest(SandboxTest):
 
     def test_asks_again_when_the_browser_signs_in_as_main(self):
         # Login, "sign in again?" (yes by default), login again, then the token.
-        result = self.wizard("\n\n2\n" + "\n\n\n\n", FAKE_LOGGED_OUT="2", FAKE_SAME_EMAIL="2")
+        result = self.wizard("\n\n\n2\n" + "\n\n\n\n", FAKE_LOGGED_OUT="2", FAKE_SAME_EMAIL="2")
         self.assertIn("already connected as account main", result.stdout)
         self.assertEqual(self.logins(), {"2": 2})
         self.assertIn("✓ Signed in: 2@example.com", result.stdout)
         self.assertEqual(self.token("2"), fake_token("2"))
 
     def test_pasted_token_when_the_screen_shows_none(self):
-        result = self.wizard(f"\n\n2\n\n\n{fake_token('2')}\n", FAKE_LOGGED_OUT="2", FAKE_TOKEN_GARBLED="2")
+        result = self.wizard(f"\n\n\n2\n\n\n{fake_token('2')}\n", FAKE_LOGGED_OUT="2", FAKE_TOKEN_GARBLED="2")
         self.assertIn("Claude Code showed no token", result.stdout)
         self.assertEqual(self.token("2"), fake_token("2"))
 
     def test_puts_ccm_on_path_and_uninstall_takes_it_back(self):
-        result = self.wizard("\n\n1\n", PATH=os.environ["PATH"], SHELL="/bin/zsh")
+        result = self.wizard("\n\nn\n1\n", PATH=os.environ["PATH"], SHELL="/bin/zsh")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         rc = self.box.home / ".zshrc"
         self.assertIn(f'export PATH="{self.box.bin}:$PATH"', rc.read_text())
@@ -555,6 +557,53 @@ class UpdateTest(SandboxTest):
         status = self.box.ccm("status")
         self.assertIn(f"ccm 99.0.0 is available (you have {ccm.VERSION}): ccm update", status.stdout)
         self.assertIn("99.0.0 is available", self.box.ccm("version").stdout)
+
+
+class StatuslineTest(SandboxTest):
+    LIMITS = {"rate_limits": {"five_hour": {"used_percentage": 42, "resets_at": int(time.time()) + 3600},
+                              "seven_day": {"used_percentage": 10, "resets_at": int(time.time()) + 86400}}}
+
+    def write_settings(self, **changes):
+        path = self.box.home / ".claude" / "settings.json"
+        data = json.loads(path.read_text())
+        data.update(changes)
+        path.write_text(json.dumps(data))
+
+    def statusline(self, **extra):
+        result = self.box.ccm("statusline", stdin=json.dumps(self.LIMITS), **extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return [ccm.ANSI_RE.sub("", row) for row in result.stdout.splitlines()]
+
+    def test_runs_under_the_status_line_already_set_up_and_gives_it_back(self):
+        mine = {"type": "command", "command": "printf MINE", "padding": 0}
+        self.write_settings(statusLine=mine)
+        self.setup_accounts(3)
+        self.assertEqual(self.box.ccm("statusline", "on").returncode, 0)
+        line = self.box.settings()["statusLine"]
+        self.assertTrue(ccm.is_ccm_statusline(line))
+        self.assertEqual(line["padding"], 0)
+        rows = self.statusline()
+        self.assertEqual(rows[0], "MINE")
+        self.assertIn("● main 42%·10%", rows[1])
+        self.assertIn("2 ?", rows[1])
+        self.assertIn("42%", self.box.ccm("status").stdout)
+        self.assertEqual(self.box.ccm("statusline", "off").returncode, 0)
+        self.assertEqual(self.box.settings()["statusLine"], mine)
+
+    def test_marks_the_session_account_and_keeps_its_usage(self):
+        self.setup_accounts(3)
+        self.box.ccm("statusline", "on")
+        rows = self.statusline(CLAUDE_CONFIG_DIR=str(self.box.home / ".claude-accounts" / "accounts" / "2"))
+        self.assertEqual(len(rows), 1)
+        self.assertIn("● 2 42%·10%", rows[0])
+        self.assertIn("main ?", rows[0])
+
+    def test_uninstall_takes_the_line_away(self):
+        self.setup_accounts(2)
+        self.box.ccm("statusline", "on")
+        self.assertIn("statusLine", self.box.settings())
+        self.box.ccm("uninstall")
+        self.assertNotIn("statusLine", self.box.settings())
 
 
 class UnitTest(unittest.TestCase):

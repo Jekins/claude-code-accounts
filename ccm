@@ -26,7 +26,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 MAIN = "main"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 TOKEN_RE = re.compile(r"^sk-ant-oat01-[A-Za-z0-9_-]{20,}$")
@@ -206,6 +206,10 @@ def usage_dir():
 
 def update_state_path():
     return state_dir() / "update.json"
+
+
+def statusline_state_path():
+    return state_dir() / "statusline.json"
 
 
 def tokens_dir():
@@ -1386,8 +1390,13 @@ def live():
     return sys.stdout.isatty() and sys.stdin.isatty() and os.environ.get("TERM") != "dumb"
 
 
+COLOR = {"always": False}
+
+
 def paint(text, *styles):
-    if not text or not styles or not sys.stdout.isatty() or os.environ.get("TERM") == "dumb" or "NO_COLOR" in os.environ:
+    if not text or not styles or "NO_COLOR" in os.environ:
+        return text
+    if not COLOR["always"] and (not sys.stdout.isatty() or os.environ.get("TERM") == "dumb"):
         return text
     return "".join(f"\x1b[{STYLES[s]}m" for s in styles) + text + "\x1b[0m"
 
@@ -1782,6 +1791,10 @@ def wizard(claude, total):
     done("Claude Code settings: " + ("hooks added, a copy of the old settings kept" if changed else "already set up"))
     if rc:
         done(f"PATH: {tilde(rc)}")
+    if not statusline_is_on():
+        print()
+        if yes("Show every account's usage at the bottom of Claude Code sessions?"):
+            statusline_on()
 
     stepper(2)
     existing = list_accounts()[1:]
@@ -2008,6 +2021,8 @@ def cmd_status(argv):
                      f"background tasks run on {daemon}" if daemon else "no background tasks running"]))
     if not with_quota:
         hint("check usage on every account now: ccm status --quota")
+    if not statusline_is_on():
+        hint("see every account's usage inside Claude Code: ccm statusline on")
     waiting = len(load_queue())
     if waiting:
         warn(f"background tasks waiting to move: {waiting} (log: {log_path()})")
@@ -2112,6 +2127,7 @@ def remove_path_lines():
 
 
 def cmd_uninstall(_argv):
+    statusline_off(quiet=True)
     real, data, old_text = load_settings()
     strip_ccm_hooks(data)
     if save_settings(real, data, old_text):
@@ -2137,6 +2153,7 @@ HELP = f"""ccm {VERSION}: Claude Code on several accounts
   ccm as NAME [arguments]     claude under NAME only, without switching
   ccm add NAME / remove NAME  add an account with a name of your choice / sign out of it and remove it
   ccm sync                    copy MCP servers and project settings from the main account to the others
+  ccm statusline on|off       show every account's usage at the bottom of Claude Code sessions
   ccm update                  install the latest version of ccm
   ccm uninstall               remove the hooks and ccm; accounts stay
 
@@ -2156,6 +2173,152 @@ def cmd_help(_argv):
 def cmd_version(_argv):
     latest = newer_version()
     print(VERSION + (f" ({latest} is available: ccm update)" if latest else ""))
+    return 0
+
+
+# ---------------------------------------------------------------- usage line in Claude Code
+
+def statusline_command():
+    return f"{shlex.quote(str(bin_dir() / 'ccm'))} statusline"
+
+
+def is_ccm_statusline(value):
+    return isinstance(value, dict) and bool(re.search(r"(^|/)ccm'?\s+statusline\s*$", str(value.get("command") or "")))
+
+
+def statusline_is_on():
+    try:
+        _, data, _ = load_settings()
+    except CcmError:
+        return False
+    return is_ccm_statusline(data.get("statusLine"))
+
+
+def statusline_on():
+    """Puts ccm's usage line under the status line already set up, which keeps running first."""
+    real, data, old_text = load_settings()
+    current = data.get("statusLine")
+    if is_ccm_statusline(current):
+        done("The usage line is already on")
+        return 0
+    wrapped = current.get("command") if isinstance(current, dict) and current.get("type", "command") == "command" else None
+    write_json(statusline_state_path(), {"previous": current, "command": wrapped})
+    data["statusLine"] = dict(current if isinstance(current, dict) else {}, type="command", command=statusline_command())
+    save_settings(real, data, old_text)
+    done("Every account's usage now shows at the bottom of Claude Code sessions"
+         + (", under your own status line" if wrapped else ""))
+    hint("Restart Claude Code windows that are already open if they don't show it. Turn it off: ccm statusline off")
+    return 0
+
+
+def statusline_off(quiet=False):
+    real, data, old_text = load_settings()
+    saved = read_json(statusline_state_path(), {})
+    if is_ccm_statusline(data.get("statusLine")):
+        previous = saved.get("previous") if isinstance(saved, dict) else None
+        if previous:
+            data["statusLine"] = previous
+        else:
+            data.pop("statusLine", None)
+        save_settings(real, data, old_text)
+        if not quiet:
+            done("The usage line is off" + (", your own status line is back" if previous else ""))
+    elif not quiet:
+        done("The usage line is not on")
+    with contextlib.suppress(FileNotFoundError):
+        statusline_state_path().unlink()
+    return 0
+
+
+def session_account():
+    """The ccm account of the Claude Code session around this process, or None for a config dir ccm does not manage."""
+    config = os.environ.get("CLAUDE_CONFIG_DIR")
+    if config and _inside(config, accounts_dir()):
+        name = Path(os.path.realpath(config)).name
+        return name if NAME_RE.match(name) else None
+    if not config or os.path.realpath(config) == os.path.realpath(main_dir()):
+        return MAIN
+    return None
+
+
+def usage_from_statusline(data):
+    """The session account's windows from the rate_limits Claude Code hands its status line."""
+    limits = data.get("rate_limits") if isinstance(data, dict) else None
+    windows = {}
+    for key in ("five_hour", "seven_day"):
+        window = limits.get(key) if isinstance(limits, dict) else None
+        if isinstance(window, dict) and window.get("used_percentage") is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                windows[key] = {"utilization": float(window["used_percentage"]) / 100,
+                                "resetsAt": window.get("resets_at")}
+    return {"unifiedWindows": windows} if windows else None
+
+
+def remember_usage(name, info):
+    # The status line redraws often; a write a minute keeps the age shown by `ccm status` honest.
+    old = read_usage(name)
+    if old and old["info"].get("unifiedWindows") == info["unifiedWindows"] \
+            and time.time() - float(old.get("time") or 0) < 60:
+        return
+    with contextlib.suppress(OSError):
+        write_json(usage_dir() / f"{name}.json", {"time": time.time(), "info": info})
+
+
+def share_text(info, now):
+    windows = info.get("unifiedWindows") if isinstance(info.get("unifiedWindows"), dict) else {}
+    parts = []
+    for key in ("five_hour", "seven_day"):
+        window = windows.get(key)
+        reset = _epoch(window.get("resetsAt")) if isinstance(window, dict) else None
+        if not isinstance(window, dict) or window.get("utilization") is None:
+            parts.append(paint("?", "dim"))
+        elif reset and reset <= now:
+            parts.append(paint("–", "dim"))
+        else:
+            share = float(window["utilization"])
+            parts.append(paint(f"{round(share * 100)}%",
+                               "err" if share >= switch_at() else "warn" if share >= 0.75 else "ok"))
+    return paint("·", "dim").join(parts)
+
+
+def statusline_text(this):
+    now = time.time()
+    cells = []
+    for name in list_accounts():
+        label = paint(f"● {name}", "accent", "bold") if name == this else name
+        until = limited_until(name)
+        usage = read_usage(name)
+        if until:
+            cells.append(f"{label} " + paint(f"✗ {fmt_time(until)}", "err"))
+        else:
+            cells.append(f"{label} " + (share_text(usage["info"], now) if usage else paint("?", "dim")))
+    return paint("ccm 5h·7d", "dim") + "  " + "   ".join(cells)
+
+
+def cmd_statusline(argv):
+    """`ccm statusline` is Claude Code's status line command: the status line it wraps, then every account's usage."""
+    if argv in (["on"], ["off"]):
+        return statusline_on() if argv == ["on"] else statusline_off()
+    if argv:
+        die("usage: ccm statusline [on|off]")
+    COLOR["always"] = True
+    raw = "" if sys.stdin.isatty() else sys.stdin.read()
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        data = {}
+    this = session_account()
+    info = usage_from_statusline(data)
+    if this and info:
+        remember_usage(this, info)
+    saved = read_json(statusline_state_path(), {})
+    wrapped = saved.get("command") if isinstance(saved, dict) else None
+    if wrapped:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            out = subprocess.run(wrapped, shell=True, input=raw, capture_output=True, text=True, timeout=10).stdout
+            if out.strip():
+                print(out.rstrip("\n"))
+    print(statusline_text(this))
     return 0
 
 
@@ -2262,7 +2425,7 @@ COMMANDS = {
     "add": cmd_add, "remove": cmd_remove, "sync": cmd_sync, "uninstall": cmd_uninstall,
     "token": cmd_token, "hook": cmd_hook, "check": cmd_check, "rotate": cmd_rotate,
     "help": cmd_help, "version": cmd_version, "update": cmd_update, "check-update": cmd_check_update,
-    "refresh": cmd_refresh,
+    "refresh": cmd_refresh, "statusline": cmd_statusline,
 }
 
 

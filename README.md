@@ -20,7 +20,7 @@ curl -fsSL https://raw.githubusercontent.com/Jekins/claude-code-accounts/main/in
 A setup wizard then walks you through three steps, waiting for Enter before each step and before each browser window:
 
 1. **Check:** finds Claude Code and checks that you are signed in to your main account.
-2. **Install:** shows what will change, then installs `ccm` and its hooks.
+2. **Install:** shows what will change, then installs `ccm` and its hooks, and offers to show every account's usage inside Claude Code.
 3. **Accounts:** asks how many accounts you have and connects the others one by one. For each, the browser opens twice: to sign in, and to create a token for background tasks. Both times sign in to **that** account. If the browser signs you in to your main account on its own, open the link from the Claude Code screen in a private window.
 
 At the end the wizard shows which accounts are connected and briefly explains how to use them.
@@ -31,12 +31,33 @@ At the end the wizard shows which accounts are connected and briefly explains ho
 ccm              # run instead of claude, with any of its flags
 claude --bg "…"  # start background tasks as usual; they switch accounts on their own
 ccm status       # your accounts, their 5h/7d usage and which have run out
+ccm statusline on  # every account's usage at the bottom of Claude Code sessions
 ccm update       # install the latest version of ccm
 ```
 
 After installing, open a new terminal window and restart any Claude Code windows that are already open.
 
 To connect more accounts, run the install command again. The wizard skips accounts that are already set up.
+
+## Usage of every account inside Claude Code
+
+```sh
+ccm statusline on    # the setup wizard offers this too
+ccm statusline off
+```
+
+A line at the bottom of every Claude Code session shows each account's 5h·7d usage:
+
+```
+ccm 5h·7d  ● main 52%·9%   2 78%·50%   3 ✗ 17:29   4 ?
+```
+
+- `●` marks the account this session runs on. Its numbers are live.
+- Other accounts show their last check. `ccm status --quota` checks them all now, and a session on an account updates it too.
+- `✗ 17:29`: the account has run out until 17:29. `?`: not checked yet. `–`: the window has reset since the last check.
+- Green, then yellow from 75%, red at the switch threshold.
+
+If you already have a status line, it stays, with the usage line under it. `ccm statusline off` puts it back as it was.
 
 ## Update
 
@@ -82,12 +103,13 @@ Background tasks run on the daemon's sign-in, and the daemon has one sign-in: th
 | `ccm login [NAME]` | signs in to accounts that are not signed in and creates missing tokens; with NAME, signs in to that account again |
 | `ccm token NAME [--remove]` | creates the account's background-task token again, or deletes it |
 | `ccm status [--quota]` | accounts, sign-ins, tokens, which have run out, where background tasks run, and 5h/7d usage from the last check; `--quota` checks every account now |
+| `ccm statusline on` / `off` | show every account's usage at the bottom of Claude Code sessions / put your status line back |
 | `ccm update` | install the latest version of `ccm` |
 | `ccm use NAME` | the next run starts on this account |
 | `ccm as NAME [arguments]` | `claude` under this account only, without switching |
 | `ccm add NAME` / `ccm remove NAME` | add an account with a name of your choice / sign out of it and delete its folder and token |
 | `ccm sync` | copy MCP servers and project settings from the main account to the others |
-| `ccm uninstall` | remove the hooks and `ccm`; accounts and tokens stay |
+| `ccm uninstall` | remove the hooks, the usage line and `ccm`; accounts and tokens stay |
 
 Setup without questions (from a script, for example): `python3 ccm setup 4`, then `ccm login`.
 
