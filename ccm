@@ -32,6 +32,8 @@ NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 TOKEN_RE = re.compile(r"^sk-ant-oat01-[A-Za-z0-9_-]{20,}$")
 # Hook events ccm listens to, with their matcher.
 HOOK_EVENTS = {"StopFailure": "rate_limit", "PostToolUse": None}
+# Ends the PATH line setup adds to the shell startup file, so uninstall can find it.
+PATH_MARK = "  # added by ccm"
 
 # Variables Claude Code sets for one session's hooks and tools. A daemon or a claude that ccm
 # starts from a hook must not inherit them: CLAUDE_CODE_CHILD_SESSION, for one, turns off
@@ -264,7 +266,7 @@ def list_accounts():
 def require_account(name):
     accounts = list_accounts()
     if name not in accounts:
-        die(f"no account '{name}'. Accounts: {', '.join(accounts)}")
+        die(f"нет аккаунта «{name}». Есть: {', '.join(accounts)}")
     return name
 
 
@@ -291,7 +293,7 @@ def account_env(name):
 def claude_bin():
     found = os.environ.get("CCM_CLAUDE_BIN") or shutil.which("claude")
     if not found:
-        die("claude is not on PATH. Install Claude Code first: https://code.claude.com/docs/en/setup")
+        die("не найден Claude Code (команда claude). Установите его: https://code.claude.com/docs/en/setup")
     return found
 
 
@@ -514,7 +516,7 @@ def prepare_account(name):
 
 def remove_account_dir(path):
     if path.is_symlink() or not _inside(path, accounts_dir()) or os.path.realpath(path) == os.path.realpath(accounts_dir()):
-        die(f"refusing to delete {path}")
+        die(f"не удаляю {path}: это не папка аккаунта ccm")
     for entry in path.iterdir():
         if entry.is_symlink():
             entry.unlink()
@@ -534,9 +536,9 @@ def load_settings():
     try:
         data = json.loads(text)
     except ValueError as exc:
-        die(f"{path} is not valid JSON ({exc}); fix it and run again")
+        die(f"{path} — не JSON ({exc}). Исправьте файл и запустите снова")
     if not isinstance(data, dict):
-        die(f"{path} must hold a JSON object")
+        die(f"в {path} должен быть JSON-объект")
     return real, data, text
 
 
@@ -615,9 +617,11 @@ def auth_status(name, claude):
         return {}
 
 
-def probe(name, claude, timeout=60):
+def probe(name, claude, timeout=60, token=None):
     """One tiny Haiku request; returns its rate_limit_info (windows, statuses, reset times)."""
     env = account_env(name)
+    if token:
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = token
     env.update(CLAUDE_CODE_MAX_RETRIES="0", CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS="0")
     # One fixed, empty working dir: Claude Code adds a projects/ entry for every new cwd.
     cwd = state_dir() / "probe"
@@ -909,16 +913,16 @@ class Session:
     def wait_for_reset(self, session_id):
         candidates = [(limited_until(n) or time.time(), n) for n in self.accounts if self.logged_in(n)]
         if not candidates:
-            say("no account is logged in. Run: ccm login")
+            say("ни один аккаунт не вошёл. Запустите: ccm setup")
             return None
         until, name = min(candidates)
         hint = f"ccm --resume {session_id}"
         if os.environ.get("CCM_NO_WAIT") == "1":
-            say(f"All accounts are at their usage limit; the first one frees up at {fmt_time(until)} ({name}). "
-                f"Continue later: {hint}")
+            say(f"Лимит кончился у всех аккаунтов. Первым освободится {name} в {fmt_time(until)}. "
+                f"Продолжить потом: {hint}")
             return None
-        say(f"All accounts are at their usage limit. Waiting until {fmt_time(until)} to continue on {name}; "
-            f"Ctrl+C stops waiting.")
+        say(f"Лимит кончился у всех аккаунтов. Жду до {fmt_time(until)} и продолжу на {name}. "
+            f"Ctrl+C — не ждать.")
         try:
             while True:
                 left = until - time.time()
@@ -926,7 +930,7 @@ class Session:
                     break
                 time.sleep(min(left, 30))
         except KeyboardInterrupt:
-            say(f"Stopped. Continue later: {hint}")
+            say(f"Остановлено. Продолжить потом: {hint}")
             return None
         return name
 
@@ -944,14 +948,14 @@ def warn_if_not_set_up():
         say(str(exc))
         return
     if not has_ccm_hook(data):
-        say("auto-switch is off: the ccm hook is not in settings.json. Run: ccm setup")
+        say("автопереключение выключено: в settings.json нет хуков ccm. Запустите: ccm setup")
 
 
 def cmd_run(args):
     claude = claude_bin()
     accounts = list_accounts()
     if len(accounts) < 2:
-        say("only one account is set up, so there is nothing to switch to. Add accounts: ccm setup 4")
+        say("настроен только один аккаунт, переключаться не на что. Добавьте аккаунты: ccm setup")
     warn_if_not_set_up()
     run_dir().mkdir(parents=True, exist_ok=True)
     wrapper_pid = os.getpid()
@@ -979,11 +983,11 @@ def cmd_run(args):
             session.mark_limited(account, str(record.get("message") or "usage limit"))
             session_id = record.get("session_id")
             if not session_id:
-                say(f"account {account} hit its usage limit, but the session id is unknown. Start again: ccm --continue")
+                say(f"у аккаунта {account} кончился лимит, но номер сессии неизвестен. Продолжите: ccm --continue")
                 return code
             quick_fails = quick_fails + 1 if time.monotonic() - started < 90 else 0
             if quick_fails > 2 * len(accounts):
-                say(f"every account stops right after start; giving up. Continue later: ccm --resume {session_id}")
+                say(f"на всех аккаунтах сессия сразу останавливается, прекращаю. Продолжить потом: ccm --resume {session_id}")
                 return code
             following = session.next_account(account, session_id)
             if following is None:
@@ -994,11 +998,11 @@ def cmd_run(args):
             if transcript and not os.path.exists(transcript):
                 # Claude Code saves no transcript for a session whose only turn failed.
                 session_args = list(carried)
-                say(f"{session.label(account)} hit its usage limit before the session had any saved "
-                    f"messages. Starting a new session on {session.label(following)}; send your request again.")
+                say(f"У {session.label(account)} кончился лимит до первого сохранённого сообщения. Открываю "
+                    f"новую сессию на {session.label(following)}: отправьте запрос ещё раз.")
             else:
                 session_args = carried + ["--resume", session_id, resume_prompt()]
-                say(f"{session.label(account)} hit its usage limit. Continuing on {session.label(following)}.")
+                say(f"У {session.label(account)} кончился лимит. Продолжаю на {session.label(following)}.")
             account = following
     finally:
         with contextlib.suppress(FileNotFoundError):
@@ -1118,7 +1122,7 @@ def cmd_hook(_argv):
     if not hit_limit:
         print(json.dumps({
             "continue": False,
-            "stopReason": f"ccm: account {account} is at its usage limit; this session moves to another account",
+            "stopReason": f"ccm: у аккаунта {account} кончается лимит, сессия переезжает на другой аккаунт",
         }))
     return 0
 
@@ -1130,12 +1134,12 @@ def cmd_check(argv):
     name = argv[0]
     info = probe(name, claude_bin())
     if info is None:
-        log(f"check {name}: no answer")
+        log(f"проверка {name}: нет ответа")
         return 1
     until = exhausted_until(info)
     if until:
-        set_mark(name, until, f"quota check: {quota_text(info)}", "check")
-        log(f"check {name}: used up ({quota_text(info)}); free at {fmt_time(until)}")
+        set_mark(name, until, f"проверка: {quota_text(info)}", "check")
+        log(f"проверка {name}: лимит на исходе ({quota_text(info)}), до {fmt_time(until)}")
     return 0
 
 
@@ -1201,7 +1205,7 @@ def free_bg_account(claude, current, exclude=()):
         info = probe(name, claude)
         until = exhausted_until(info) if info else None
         if until:
-            set_mark(name, until, f"quota check: {quota_text(info)}", "check")
+            set_mark(name, until, f"проверка: {quota_text(info)}", "check")
             continue
         return name
     return None
@@ -1218,18 +1222,18 @@ def daemon_on_free_account(claude):
         name = free_bg_account(claude, current, failed)
         if name:
             if start_daemon(claude, name):
-                log(f"daemon restarted on {name}")
+                log(f"демон фоновых задач перезапущен на {name}")
                 return name
-            log(f"could not start the daemon on {name}")
+            log(f"не удалось запустить демон на {name}")
             failed.add(name)
             continue
         pool = bg_pool()
         # At least a minute, so a daemon that keeps failing to start is not retried in a busy loop.
         until = max(min(limited_until(n) or time.time() for n in pool), time.time() + 60)
         if os.environ.get("CCM_NO_WAIT") == "1":
-            log(f"every account ({', '.join(pool)}) is at its usage limit; sessions wait in {queue_dir()}")
+            log(f"лимит кончился у всех аккаунтов ({', '.join(pool)}); задачи ждут в {queue_dir()}")
             return None
-        log(f"every account ({', '.join(pool)}) is at its usage limit; waiting until {fmt_time(until)}")
+        log(f"лимит кончился у всех аккаунтов ({', '.join(pool)}); жду до {fmt_time(until)}")
         while time.time() < until:
             time.sleep(min(until - time.time(), 60))
         failed.clear()
@@ -1246,10 +1250,10 @@ def move_bg_session(claude, record, account):
         capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
     )
     if result.returncode == 0:
-        log(f"session {record['job']} ({record['account']}) resumed on {account}")
+        log(f"задача {record['job']} ({record['account']}) продолжена на {account}")
     else:
         detail = (result.stderr or result.stdout).strip().splitlines()[-1:] or ["no output"]
-        log(f"session {record['job']}: resume failed (exit {result.returncode}): {detail[0]}")
+        log(f"задача {record['job']}: не удалось продолжить (код {result.returncode}): {detail[0]}")
 
 
 def load_queue():
@@ -1301,61 +1305,276 @@ def cmd_rotate(_argv):
                 return code
 
 
+def ensure_on_path(directory):
+    """Adds `directory` to PATH in the shell's startup file; returns that file, or None when PATH has it."""
+    if os.path.realpath(directory) in [os.path.realpath(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p]:
+        return None
+    shell = os.path.basename(os.environ.get("SHELL", ""))
+    if shell == "zsh":
+        rc = Path.home() / ".zshrc"
+    elif shell == "bash":
+        rc = Path.home() / (".bash_profile" if sys.platform == "darwin" else ".bashrc")
+    else:
+        rc = Path.home() / ".profile"
+    line = f'export PATH="{directory}:$PATH"{PATH_MARK}'
+    text = rc.read_text() if rc.exists() else ""
+    if line not in text:
+        with open(rc, "a") as f:
+            f.write(("" if not text or text.endswith("\n") else "\n") + line + "\n")
+    return rc
+
+
 def install_self():
     src = Path(__file__).resolve()
     dst = bin_dir() / "ccm"
+    dst.parent.mkdir(parents=True, exist_ok=True)
     if os.path.realpath(dst) != str(src):
-        dst.parent.mkdir(parents=True, exist_ok=True)
         tmp = dst.with_name(".ccm.tmp")
         shutil.copyfile(str(src), str(tmp))
-        os.chmod(tmp, 0o755)
         os.replace(str(tmp), str(dst))
-    path_dirs = [os.path.realpath(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p]
-    if os.path.realpath(bin_dir()) not in path_dirs:
-        say(f"{bin_dir()} is not on PATH. Add this line to ~/.zshrc or ~/.bashrc: "
-            f'export PATH="{bin_dir()}:$PATH"')
+    os.chmod(dst, 0o755)
     return dst
+
+
+def guided():
+    """Whether setup walks the user through every step (a terminal, or CCM_WIZARD=1 in tests)."""
+    return sys.stdin.isatty() or os.environ.get("CCM_WIZARD") == "1"
+
+
+def ask(prompt, default=""):
+    print(prompt, end="", flush=True)
+    line = sys.stdin.readline()
+    if not line:
+        print()
+    return line.strip() or default
+
+
+def yes(prompt):
+    return ask(f"{prompt} [Д/н] ", "д").lower() in ("д", "да", "y", "yes")
+
+
+def read_secret(prompt):
+    if sys.stdin.isatty():
+        return getpass.getpass(prompt).strip()
+    print(prompt, end="", flush=True)
+    return sys.stdin.readline().strip()
+
+
+def run_in_pty(argv, env):
+    """Runs an interactive command on its own terminal, shown to the user as usual; returns
+    (exit code, everything it printed)."""
+    import pty
+    import select
+    import termios
+    import tty
+    size = None
+    with contextlib.suppress(OSError, ValueError):
+        size = fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\0" * 8)
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            if size:
+                fcntl.ioctl(0, termios.TIOCSWINSZ, size)
+            os.execvpe(argv[0], argv, env)
+        finally:
+            os._exit(127)
+    keyboard = sys.stdin.isatty()
+    saved = termios.tcgetattr(0) if keyboard else None
+    output = bytearray()
+    try:
+        if keyboard:
+            tty.setraw(0)
+        while True:
+            ready, _, _ = select.select([fd] + ([0] if keyboard else []), [], [])
+            if fd in ready:
+                try:
+                    data = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                output += data
+                os.write(sys.stdout.fileno(), data)
+            if 0 in ready:
+                data = os.read(0, 1024)
+                if data:
+                    os.write(fd, data)
+    finally:
+        if saved:
+            termios.tcsetattr(0, termios.TCSAFLUSH, saved)
+        os.close(fd)
+    _, status = os.waitpid(pid, 0)
+    return exit_code(status), output.decode(errors="replace")
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+
+
+def find_token(output):
+    """The token `claude setup-token` printed. Its screen wraps the token to the window width,
+    so line breaks between token characters are joined back."""
+    text = ANSI_RE.sub("", output).replace("\r", "")
+    text = re.sub(r"(?<=[A-Za-z0-9_-])\n(?=[A-Za-z0-9_-])", "", text)
+    found = re.findall(r"sk-ant-oat01-[A-Za-z0-9_-]{20,}", text)
+    return found[-1] if found else None
+
+
+def obtain_token(name, claude):
+    """Background sessions run on the daemon's login, and ccm can hand the daemon only a long-lived
+    token: `claude setup-token` makes one for the account signed in to the browser."""
+    print(f"  Токен для фоновых задач: браузер откроется ещё раз, снова войдите как аккаунт {name}.")
+    _, output = run_in_pty([claude, "setup-token"], account_env(name))
+    token = find_token(output)
+    if token and probe(name, claude, token=token) is not None:
+        save_token(name, token)
+        print(f"  ✓ Токен сохранён")
+        return True
+    token = read_secret("  Не вышло забрать токен автоматически. Скопируйте из окна выше строку sk-ant-oat01-… "
+                        "и вставьте сюда (её не будет видно; Enter — пропустить): ")
+    if not token:
+        print(f"  Пропущено: фоновые задачи не будут переезжать на {name}. Позже: ccm token {name}")
+        return False
+    if not TOKEN_RE.match(token):
+        print(f"  Это не токен (он начинается с sk-ant-oat01-). Повторить: ccm token {name}")
+        return False
+    save_token(name, token)
+    print(f"  ✓ Токен сохранён")
+    return True
+
+
+def other_emails(name, claude):
+    emails = {}
+    for other in list_accounts():
+        if other != name:
+            status = auth_status(other, claude)
+            if status.get("loggedIn") and status.get("email"):
+                emails[status["email"]] = other
+    return emails
+
+
+def connect_account(name, claude, position, total, force_login=False, extra=()):
+    """Signs one account in and makes its token, asking again when the browser picked an account already in use."""
+    status = auth_status(name, claude)
+    taken = other_emails(name, claude)
+    print(f"\nАккаунт {position} из {total} (имя в ccm: {name})")
+    while force_login or not status.get("loggedIn") or status.get("email") in taken:
+        force_login = False
+        if status.get("loggedIn"):
+            subprocess.call([claude, "auth", "logout"], env=account_env(name),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        prepare_account(name)
+        ask("  Нажмите Enter — откроется браузер. Войдите в ДРУГОЙ ваш аккаунт Claude, не в основной.\n"
+            "  Если браузер сам заходит под основным, откройте ссылку из терминала в приватном окне. ")
+        code = subprocess.call([claude, "auth", "login"] + list(extra), env=account_env(name))
+        status = auth_status(name, claude)
+        if code != 0 or not status.get("loggedIn"):
+            print("  Вход не удался.")
+            if yes("  Попробовать ещё раз?"):
+                continue
+            return False
+        email = status.get("email")
+        if email in taken:
+            print(f"  Это {email} — он уже подключён как аккаунт {taken[email]}. Нужен другой аккаунт.")
+            if yes("  Войти заново?"):
+                continue
+            return False
+    print(f"  ✓ Вход: {status.get('email') or '?'}")
+    if not read_token(name):
+        obtain_token(name, claude)
+    else:
+        print("  ✓ Токен уже есть")
+    return True
+
+
+USAGE = """Как пользоваться:
+  ccm             запускайте вместо claude. Кончается лимит — работа сама продолжится на другом аккаунте.
+  claude --bg …   фоновые задачи запускайте как обычно: они переедут на другой аккаунт сами.
+  ccm status      какие аккаунты подключены и сколько у них осталось.
+"""
 
 
 def cmd_setup(argv):
     total = None
     if argv:
         if not argv[0].isdigit() or not 1 <= int(argv[0]) <= 20:
-            die("usage: ccm setup [N]   (N = total number of accounts, main included, 1-20)")
+            die("использование: ccm setup [N]   (N — сколько всего аккаунтов вместе с основным, 1–20)")
         total = int(argv[0])
-    claude_bin()
-    installed = install_self()
+    claude = claude_bin()
+    walk = guided()
+    if walk:
+        print(f"ccm {VERSION}: Claude Code на нескольких аккаунтах. Установка займёт пару минут на аккаунт.\n")
+        print("Шаг 1 из 3. Основной аккаунт")
+        if not auth_status(MAIN, claude).get("loggedIn"):
+            ask("  Claude Code ещё не вошёл в аккаунт. Нажмите Enter — откроется браузер, войдите в основной аккаунт. ")
+            subprocess.call([claude, "auth", "login"], env=account_env(MAIN))
+        status = auth_status(MAIN, claude)
+        if not status.get("loggedIn"):
+            die("основной аккаунт не вошёл. Запустите установку ещё раз")
+        print(f"  ✓ {status.get('email') or 'вход выполнен'}")
 
+    installed = install_self()
     real, data, old_text = load_settings()
     if "hooks" in data and not isinstance(data["hooks"], dict):
-        die(f"{settings_path()}: \"hooks\" must be an object")
+        die(f"{settings_path()}: \"hooks\" должен быть объектом")
     strip_ccm_hooks(data)
     add_ccm_hooks(data, hook_command(installed))
     # With auto-continue on, Claude Code waits for the reset and the session never stops at the limit.
     data["autoContinueAtUsageLimit"] = False
     changed = save_settings(real, data, old_text)
+    rc = ensure_on_path(bin_dir()) if walk else None
 
     existing = list_accounts()[1:]
+    if walk:
+        print("\nШаг 2 из 3. Установка")
+        print(f"  ✓ ccm: {installed}")
+        print(f"  ✓ Настройки Claude Code: {settings_path()}" + (" (старая версия сохранена рядом)" if changed else ""))
+        if rc:
+            print(f"  ✓ Команда ccm добавлена в {rc}")
+        if total is None:
+            default = str(len(existing) + 1 if existing else 2)
+            while True:
+                answer = ask(f"\n  Сколько у вас аккаунтов Claude вместе с основным? [{default}] ", default)
+                if answer.isdigit() and 1 <= int(answer) <= 20:
+                    total = int(answer)
+                    break
+                print("  Введите число от 1 до 20.")
     wanted = [str(i) for i in range(2, total + 1)] if total else (existing or ["2"])
-    created = [name for name in wanted if name not in existing]
     conflicts = {}
     for name in sorted(set(existing) | set(wanted), key=natural_key):
         found = prepare_account(name)
         if found:
             conflicts[name] = found
+    for name, items in conflicts.items():
+        say(f"аккаунт {name} оставил себе свои {', '.join(items)} (не общие с основным)")
 
     accounts = list_accounts()
-    print(f"ccm {VERSION} installed: {installed}")
-    print(f"settings.json: {'hooks added, auto-continue at usage limit turned off' if changed else 'already set'}")
-    print(f"accounts: {', '.join(accounts)}" + (f"  (new: {', '.join(created)})" if created else ""))
-    for name, items in conflicts.items():
-        print(f"  warning: account {name} keeps its own {', '.join(items)} (not shared with main)")
+    if not walk:
+        print(f"ccm {VERSION} установлен: {installed}")
+        print(f"settings.json: {'хуки добавлены' if changed else 'уже настроен'}")
+        print(f"аккаунты: {', '.join(accounts)}")
+        path_dirs = [os.path.realpath(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+        if os.path.realpath(bin_dir()) not in path_dirs:
+            say(f'{bin_dir()} нет в PATH. Добавьте в ~/.zshrc строку: export PATH="{bin_dir()}:$PATH"')
+        print("Дальше: ccm login — вход в аккаунты и токены для фоновых задач")
+        return 0
+
+    print(f"\nШаг 3 из 3. Вход в аккаунты {accounts[1]}–{accounts[-1]}" if len(accounts) > 2
+          else "\nШаг 3 из 3. Вход в аккаунт 2" if len(accounts) == 2 else "\nШаг 3 из 3. Других аккаунтов нет")
+    if len(accounts) > 1:
+        print("  Для каждого аккаунта браузер откроется два раза: вход и токен для фоновых задач.\n"
+              "  Оба раза входите в этот аккаунт.")
+    for position, name in enumerate(accounts[1:], start=2):
+        connect_account(name, claude, position, len(accounts))
+
+    print("\nГотово.\n")
+    cmd_status([])
     print()
-    print("Next:")
-    print("  1. ccm login      - sign each new account in and make its token for background sessions;")
-    print("                      use a different Claude account for each one")
-    print("  2. ccm status     - check that every account shows its own email and has a token")
-    print("  3. ccm            - start Claude Code as usual, with the same arguments as claude")
+    print(USAGE, end="")
+    tail = ["Уже открытые окна Claude Code перезапустите, чтобы они подхватили настройки."]
+    if rc:
+        tail.insert(0, "Откройте новое окно терминала: в этом команда ccm ещё не найдётся.")
+    for line in tail:
+        print(line)
     return 0
 
 
@@ -1363,69 +1582,32 @@ def cmd_login(argv):
     claude = claude_bin()
     accounts = list_accounts()
     if argv and not argv[0].startswith("-"):
-        names = [require_account(argv[0])]
-        extra = argv[1:]
-        tokens = [n for n in names if n != MAIN]
-    else:
-        extra = argv
-        names = [n for n in accounts if not auth_status(n, claude).get("loggedIn")]
-        tokens = [n for n in accounts[1:] if not read_token(n)]
-        if not names and not tokens:
-            say("every account is signed in and has its token")
-            return cmd_status([])
-    for name in names:
-        prepare_account(name)
-        say(f"Account {name}: sign in with the Claude account meant for it. If the browser is already "
-            "signed in as another account, open the printed link in a private window.")
-        code = subprocess.call([claude, "auth", "login"] + extra, env=account_env(name))
-        if code != 0:
-            say(f"login for {name} failed (exit {code})")
-            return code
-    for name in tokens:
-        obtain_token(name, claude)
+        name = require_account(argv[0])
+        if name == MAIN:
+            die("основной аккаунт — это ваш обычный вход в Claude Code: claude auth login")
+        connect_account(name, claude, accounts.index(name) + 1, len(accounts), force_login=True, extra=argv[1:])
+        return 0
+    todo = [n for n in accounts[1:] if not auth_status(n, claude).get("loggedIn") or not read_token(n)]
+    if not todo:
+        say("все аккаунты вошли и у всех есть токен")
+        return cmd_status([])
+    for name in todo:
+        connect_account(name, claude, accounts.index(name) + 1, len(accounts), extra=argv)
     warn_duplicates({n: auth_status(n, claude) for n in accounts})
     return 0
-
-
-def read_secret(prompt):
-    if sys.stdin.isatty():
-        return getpass.getpass(prompt).strip()
-    print(prompt, end="", file=sys.stderr, flush=True)
-    return sys.stdin.readline().strip()
-
-
-def obtain_token(name, claude):
-    """Background sessions run on the daemon's login, and ccm can give the daemon only a long-lived
-    token: `claude setup-token` makes one for the account signed in to the browser."""
-    say(f"Account {name}: background sessions need a long-lived token of this account. The browser "
-        "opens once more: sign in as the same account, in a private window if needed.")
-    code = subprocess.call([claude, "setup-token"], env=account_env(name))
-    if code != 0:
-        say(f"token for {name}: claude setup-token failed (exit {code}). Try again: ccm token {name}")
-        return False
-    token = read_secret(f"Paste the token it printed for account {name} (input hidden; Enter skips): ")
-    if not token:
-        say(f"skipped: background sessions will not move to {name}. Later: ccm token {name}")
-        return False
-    if not TOKEN_RE.match(token):
-        say(f"that is not a Claude Code token (sk-ant-oat01-...); nothing saved. Try again: ccm token {name}")
-        return False
-    save_token(name, token)
-    say(f"token for {name} saved in {token_path(name)}")
-    return True
 
 
 def cmd_token(argv):
     names = [a for a in argv if a != "--remove"]
     if len(names) != 1:
-        die("usage: ccm token NAME [--remove]")
+        die("использование: ccm token ИМЯ [--remove]")
     name = require_account(names[0])
     if name == MAIN:
-        die("main needs no token: background sessions use your usual login on it")
+        die("основному аккаунту токен не нужен: фоновые задачи работают на нём через обычный вход")
     if "--remove" in argv:
         with contextlib.suppress(FileNotFoundError):
             token_path(name).unlink()
-        say(f"token for {name} removed")
+        say(f"токен аккаунта {name} удалён")
         return 0
     return 0 if obtain_token(name, claude_bin()) else 1
 
@@ -1438,8 +1620,8 @@ def warn_duplicates(statuses):
             seen.setdefault(email, []).append(name)
     for email, names in seen.items():
         if len(names) > 1:
-            say(f"accounts {', '.join(names)} are all signed in as {email}; switching between them gains nothing. "
-                f"Sign one in again: ccm login {names[-1]}")
+            say(f"аккаунты {', '.join(names)} вошли под одной почтой {email}: переключаться между ними "
+                f"бесполезно. Войдите заново: ccm login {names[-1]}")
 
 
 def _parallel(names, func):
@@ -1466,16 +1648,16 @@ def cmd_status(argv):
     if with_quota:
         quotas = _parallel([n for n in accounts if (statuses.get(n) or {}).get("loggedIn")],
                            lambda n: probe(n, claude))
-    rows = [("", "ACCOUNT", "SIGNED IN AS", "BACKGROUND", "LIMIT") + (("QUOTA",) if with_quota else ())]
+    rows = [("", "АККАУНТ", "ВХОД", "ФОНОВЫЕ", "ЛИМИТ") + (("ОСТАТОК",) if with_quota else ())]
     for name in accounts:
         status = statuses.get(name) or {}
         if status.get("loggedIn"):
             who = f"{status.get('email') or '?'} ({status.get('subscriptionType') or '?'})"
         else:
-            who = "not logged in"
-        background = "usual login" if name == MAIN else ("token" if read_token(name) else "no token")
+            who = "не вошёл"
+        background = "обычный вход" if name == MAIN else ("токен" if read_token(name) else "нет токена")
         until = limited_until(name)
-        limit = f"reached, free at {fmt_time(until)}" if until else "-"
+        limit = f"кончился, до {fmt_time(until)}" if until else "-"
         row = ("*" if name == current else "", name, who, background, limit)
         if with_quota:
             row += (quota_text(quotas.get(name)),)
@@ -1483,23 +1665,24 @@ def cmd_status(argv):
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     for row in rows:
         print("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip())
-    print("\n* = the account the next `ccm` starts on")
+    print("\n* — с этого аккаунта начнёт следующий ccm")
     daemon = daemon_account(claude, account_env(MAIN))
     waiting = len(load_queue())
-    print(f"background sessions: {'daemon on ' + daemon if daemon else 'no daemon running'}"
-          + (f"; {waiting} waiting to move (log: {log_path()})" if waiting else ""))
-    print(f"switch point: {round(switch_at() * 100)}% of a 5h or 7d window (CCM_SWITCH_AT)")
+    print(f"фоновые задачи: {'на аккаунте ' + daemon if daemon else 'сейчас не запущены'}"
+          + (f"; ждут переезда: {waiting} (журнал: {log_path()})" if waiting else ""))
+    print(f"переключение при {round(switch_at() * 100)}% окна 5h или 7d (CCM_SWITCH_AT)")
     warn_duplicates(statuses)
     for name in accounts[1:]:
         items = link_shared(name, create=False)
         if items:
-            say(f"account {name}: not shared with main yet: {', '.join(items)} (fixed on its next start)")
+            say(f"аккаунт {name}: ещё не общие с основным: {', '.join(items)} (исправится при следующем запуске)")
     try:
         _, data, _ = load_settings()
         if not has_ccm_hook(data):
-            say("the ccm hooks are not all in settings.json, so switching may not happen. Run: ccm setup")
+            say("в settings.json нет всех хуков ccm, переключение может не сработать. Запустите: ccm setup")
         elif data.get("autoContinueAtUsageLimit", True):
-            say("auto-continue at usage limit is on, so Claude Code waits instead of switching. Run: ccm setup")
+            say("включено «Continue automatically at usage limit»: Claude Code ждёт сброса вместо переключения. "
+                "Запустите: ccm setup")
     except CcmError as exc:
         say(str(exc))
     return 0
@@ -1507,7 +1690,7 @@ def cmd_status(argv):
 
 def quota_text(info):
     if not info:
-        return "unknown"
+        return "неизвестно"
     windows = info.get("unifiedWindows") if isinstance(info.get("unifiedWindows"), dict) else {}
     parts = []
     for key, short in (("five_hour", "5h"), ("seven_day", "7d")):
@@ -1516,22 +1699,22 @@ def quota_text(info):
             text = f"{short} {round(float(window['utilization']) * 100)}%"
             reset = _epoch(window.get("resetsAt"))
             if reset:
-                text += f" (resets {fmt_time(reset)})"
+                text += f" (сброс {fmt_time(reset)})"
             parts.append(text)
-    return ", ".join(parts) or str(info.get("status") or "unknown")
+    return ", ".join(parts) or str(info.get("status") or "неизвестно")
 
 
 def cmd_use(argv):
     if len(argv) != 1:
-        die("usage: ccm use NAME")
+        die("использование: ccm use ИМЯ")
     write_current(require_account(argv[0]))
-    say(f"the next ccm starts on {argv[0]}")
+    say(f"следующий ccm начнёт с аккаунта {argv[0]}")
     return 0
 
 
 def cmd_as(argv):
     if not argv:
-        die("usage: ccm as NAME [claude arguments]")
+        die("использование: ccm as ИМЯ [аргументы claude]")
     name = require_account(argv[0])
     claude = claude_bin()
     prepare_account(name)
@@ -1541,27 +1724,26 @@ def cmd_as(argv):
 
 def cmd_add(argv):
     if len(argv) != 1 or not NAME_RE.match(argv[0]) or argv[0] == MAIN:
-        die("usage: ccm add NAME   (letters, digits, '.', '_', '-'; not 'main')")
+        die("использование: ccm add ИМЯ   (буквы, цифры, '.', '_', '-'; не 'main')")
     name = argv[0]
     if name in list_accounts():
-        die(f"account {name} already exists")
+        die(f"аккаунт {name} уже есть")
     prepare_account(name)
-    say(f"account {name} added. Sign it in: ccm login {name}")
+    say(f"аккаунт {name} добавлен. Войдите в него: ccm login {name}")
     return 0
 
 
 def cmd_remove(argv):
     names = [a for a in argv if a != "--yes"]
     if len(names) != 1:
-        die("usage: ccm remove NAME [--yes]")
+        die("использование: ccm remove ИМЯ [--yes]")
     name = require_account(names[0])
     if name == MAIN:
-        die("the main account is your usual Claude Code login; ccm does not remove it")
+        die("основной аккаунт — это ваш обычный вход в Claude Code; ccm его не удаляет")
     if "--yes" not in argv:
         if not sys.stdin.isatty():
-            die("add --yes to remove without a question")
-        answer = input(f"Sign out account {name} and delete {account_dir(name)}? [y/N] ")
-        if answer.strip().lower() not in ("y", "yes"):
+            die("добавьте --yes, чтобы удалить без вопроса")
+        if not yes(f"Выйти из аккаунта {name} и удалить {account_dir(name)}?"):
             return 1
     claude = claude_bin()
     subprocess.call([claude, "auth", "logout"], env=account_env(name),
@@ -1571,7 +1753,7 @@ def cmd_remove(argv):
         with contextlib.suppress(FileNotFoundError):
             path.unlink()
     write_current(read_current(list_accounts()))
-    say(f"account {name} removed")
+    say(f"аккаунт {name} удалён")
     return 0
 
 
@@ -1579,47 +1761,56 @@ def cmd_sync(_argv):
     for name in list_accounts()[1:]:
         conflicts = link_shared(name)
         sync_config(name)
-        note = f"; keeps its own {', '.join(conflicts)}" if conflicts else ""
-        print(f"{name}: MCP servers and project settings copied from main{note}")
-    say("a Claude Code session already open on an account may overwrite this; restart it.")
+        note = f"; свои у него: {', '.join(conflicts)}" if conflicts else ""
+        print(f"{name}: MCP-серверы и настройки проектов скопированы из основного{note}")
+    say("открытая сессия Claude Code может перезаписать это — перезапустите её")
     return 0
+
+
+def remove_path_lines():
+    for rc in (".zshrc", ".bash_profile", ".bashrc", ".profile"):
+        path = Path.home() / rc
+        with contextlib.suppress(OSError):
+            lines = path.read_text().splitlines(keepends=True)
+            kept = [line for line in lines if not line.rstrip("\n").endswith(PATH_MARK)]
+            if kept != lines:
+                path.write_text("".join(kept))
+                print(f"убрана строка ccm из {path}")
 
 
 def cmd_uninstall(_argv):
     real, data, old_text = load_settings()
     strip_ccm_hooks(data)
     if save_settings(real, data, old_text):
-        print(f"removed the ccm hooks from {settings_path()}")
+        print(f"хуки ccm убраны из {settings_path()}")
     installed = bin_dir() / "ccm"
     if installed.is_file() and not installed.is_symlink() and "ccm - Claude Code on several" in installed.read_text():
         installed.unlink()
-        print(f"removed {installed}")
-    print(f"kept: accounts, their logins and tokens in {ccm_home()} (delete one with: ccm remove NAME),")
-    print("      autoContinueAtUsageLimit=false in settings.json (turn back on in /config)")
+        print(f"удалён {installed}")
+    remove_path_lines()
+    print(f"остались: аккаунты, их входы и токены в {ccm_home()} (удалить аккаунт: ccm remove ИМЯ)")
+    print("«Continue automatically at usage limit» включается обратно в /config")
     return 0
 
 
-HELP = f"""ccm {VERSION} - Claude Code on several subscription accounts
+HELP = f"""ccm {VERSION}: Claude Code на нескольких аккаунтах
 
-  ccm [claude arguments]      start Claude Code; at a usage limit the session goes on on the next account
-  ccm setup [N]               install ccm, add its hooks, make accounts up to N in total (main included)
-  ccm login [NAME]            sign in the accounts that are not signed in yet, or NAME, and make
-                              their tokens for background sessions
-  ccm token NAME [--remove]   make (or delete) the background-session token of NAME again
-  ccm status [--quota]        accounts, who is signed in, which hit a limit, where background sessions
-                              run; --quota also asks each account for its 5h/7d usage (one Haiku request)
-  ccm use NAME                start the next session on NAME
-  ccm as NAME [args]          run claude on NAME only, without switching (e.g. ccm as 2 auth logout)
-  ccm add NAME / remove NAME  add an account with a custom name / sign it out and delete it
-  ccm sync                    copy MCP servers and project settings from main to the other accounts
-  ccm uninstall               remove the hooks and the installed ccm; accounts stay
+  ccm [аргументы claude]      Claude Code; кончается лимит — сессия продолжается на следующем аккаунте
+  ccm setup [N]               установка по шагам: хуки, аккаунты, вход, токены (N — всего аккаунтов)
+  ccm login [ИМЯ]             войти в аккаунты без входа и сделать недостающие токены, или заново в ИМЯ
+  ccm token ИМЯ [--remove]    заново сделать (или удалить) токен ИМЕНИ для фоновых задач
+  ccm status [--quota]        аккаунты, вход, токены, лимиты; --quota — сколько осталось в окнах 5h/7d
+  ccm use ИМЯ                 следующий ccm начнёт с ИМЕНИ
+  ccm as ИМЯ [аргументы]      claude только под ИМЕНЕМ, без переключения
+  ccm add ИМЯ / remove ИМЯ    добавить аккаунт со своим именем / выйти из него и удалить
+  ccm sync                    скопировать MCP-серверы и настройки проектов из основного в остальные
+  ccm uninstall               убрать хуки и ccm; аккаунты остаются
 
-Background sessions (claude --bg) need no wrapper: when their account is used up, ccm restarts
-the background-session daemon on the next account and resumes them there.
+Фоновые задачи (claude --bg) запускаются как обычно: когда лимит аккаунта кончается, ccm
+перезапускает демон фоновых задач на следующем аккаунте и продолжает их там.
 
-Settings, plugins, memory and session history are shared by all accounts; each account keeps
-its own login. Environment: CCM_HOME, CCM_BIN_DIR, CCM_RESUME_PROMPT, CCM_NO_WAIT=1,
-CCM_SWITCH_AT, CCM_CHECK_SEC, CCM_COOLDOWN_MIN, CCM_SHARE_EXTRA, CCM_CLAUDE_BIN.
+Переменные: CCM_SWITCH_AT, CCM_CHECK_SEC, CCM_RESUME_PROMPT, CCM_NO_WAIT=1, CCM_COOLDOWN_MIN,
+CCM_SHARE_EXTRA, CCM_HOME, CCM_BIN_DIR, CCM_CLAUDE_BIN.
 """
 
 
@@ -1651,6 +1842,9 @@ def main(argv):
     except CcmError as exc:
         say(str(exc))
         return 2
+    except KeyboardInterrupt:
+        print()
+        return 130
 
 
 if __name__ == "__main__":

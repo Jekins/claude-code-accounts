@@ -100,8 +100,12 @@ class Sandbox:
         self.tmp.cleanup()
 
 
-TOKEN2 = "sk-ant-oat01-" + "2" * 40
-TOKEN3 = "sk-ant-oat01-" + "3" * 40
+def fake_token(name):
+    return "sk-ant-oat01-" + ("x" + name) * 30
+
+
+TOKEN2 = fake_token("2")
+TOKEN3 = fake_token("3")
 
 
 def wait_for(condition, timeout=30):
@@ -124,9 +128,9 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
 
-    def save_token(self, name, token):
-        result = self.box.ccm("token", name, stdin=token + "\n")
-        self.assertEqual(result.returncode, 0, result.stderr)
+    def save_token(self, name):
+        result = self.box.ccm("token", name)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class SetupTest(SandboxTest):
@@ -180,7 +184,7 @@ class SetupTest(SandboxTest):
         (self.box.home / ".claude" / "settings.json").write_text("{broken")
         result = self.box.ccm("setup", "2")
         self.assertEqual(result.returncode, 2)
-        self.assertIn("not valid JSON", result.stderr)
+        self.assertIn("не JSON", result.stderr)
         self.assertEqual((self.box.home / ".claude" / "settings.json").read_text(), "{broken")
 
 
@@ -207,7 +211,7 @@ class SwitchTest(SandboxTest):
         self.assertEqual(launches[1]["args"][:6], ["--model", "opus", "--add-dir", "../x", "--resume", "sess-main"])
         self.assertEqual(len(launches[1]["args"]), 7)
         self.assertIn("usage limit", launches[1]["args"][6])
-        self.assertIn("main (main@example.com) hit its usage limit", result.stderr)
+        self.assertIn("У main (main@example.com) кончился лимит", result.stderr)
         mark = self.box.mark("main")
         self.assertGreater(mark["until"], started + 600)
         state = self.box.home / ".claude-accounts" / "state"
@@ -222,7 +226,7 @@ class SwitchTest(SandboxTest):
         launches = self.box.launches()
         self.assertEqual([x["account"] for x in launches], ["main", "2"])
         self.assertEqual(launches[1]["args"], ["--model", "opus"])
-        self.assertIn("send your request again", result.stderr)
+        self.assertIn("отправьте запрос ещё раз", result.stderr)
 
     def test_next_start_skips_limited_account(self):
         self.setup_accounts(3)
@@ -241,7 +245,7 @@ class SwitchTest(SandboxTest):
         self.setup_accounts(3)
         result = self.box.ccm("go", FAKE_LIMIT="main,2,3", FAKE_REJECT="main,2,3", CCM_NO_WAIT="1")
         self.assertEqual([x["account"] for x in self.box.launches()], ["main", "2", "3"])
-        self.assertIn("All accounts are at their usage limit", result.stderr)
+        self.assertIn("Лимит кончился у всех аккаунтов", result.stderr)
         self.assertIn("ccm --resume sess-3", result.stderr)
 
     def test_suspend_stops_wrapper_and_continue_resumes_both(self):
@@ -269,10 +273,10 @@ class SwitchTest(SandboxTest):
         result = self.box.ccm("status", "--quota")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("2@example.com (team)", result.stdout)
-        self.assertIn("reached, free at", result.stdout)
+        self.assertIn("кончился, до", result.stdout)
         self.assertIn("5h 25%", result.stdout)
-        self.assertIn("no token", result.stdout)
-        self.assertIn("background sessions: no daemon running", result.stdout)
+        self.assertIn("нет токена", result.stdout)
+        self.assertIn("фоновые задачи: сейчас не запущены", result.stdout)
 
 
 class HookTest(SandboxTest):
@@ -368,8 +372,8 @@ class BackgroundTest(SandboxTest):
     def setUp(self):
         super().setUp()
         self.setup_accounts(3)
-        self.save_token("2", TOKEN2)
-        self.save_token("3", TOKEN3)
+        self.save_token("2")
+        self.save_token("3")
 
     def test_limit_restarts_daemon_on_next_account_and_resumes_session(self):
         result = self.bg_hook("StopFailure", FAKE_REJECT="main")
@@ -414,7 +418,7 @@ class BackgroundTest(SandboxTest):
     def test_every_account_used_up_keeps_session_queued(self):
         self.bg_hook("StopFailure", FAKE_REJECT="main,2,3", CCM_NO_WAIT="1")
         log_file = self.box.state() / "ccm.log"
-        self.assertTrue(wait_for(lambda: log_file.exists() and "every account" in log_file.read_text()))
+        self.assertTrue(wait_for(lambda: log_file.exists() and "лимит кончился у всех" in log_file.read_text()))
         self.assertEqual(len(self.queue()), 1)
         self.assertEqual(self.resumed(), [])
 
@@ -433,12 +437,76 @@ class BackgroundTest(SandboxTest):
         self.assertEqual(path.read_text().strip(), TOKEN2)
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
-        bad = self.box.ccm("token", "3", stdin="not-a-token\n")
+        bad = self.box.ccm("token", "3", stdin="not-a-token\n", FAKE_TOKEN_GARBLED="3")
         self.assertEqual(bad.returncode, 1)
+        self.assertIn("Это не токен", bad.stdout)
         self.assertEqual((path.parent / "3").read_text().strip(), TOKEN3)
         self.assertEqual(self.box.ccm("token", "main").returncode, 2)
         status = self.box.ccm("status")
         self.assertNotIn(TOKEN2, status.stdout + status.stderr)
+
+
+class WizardTest(SandboxTest):
+    def wizard(self, answers, **extra):
+        return self.box.ccm("setup", stdin=answers, CCM_WIZARD="1", **extra)
+
+    def token(self, name):
+        path = self.box.home / ".claude-accounts" / "tokens" / name
+        return path.read_text().strip() if path.exists() else None
+
+    def logins(self):
+        path = Path(str(self.box.log) + ".auth")
+        return json.loads(path.read_text())["logins"] if path.exists() else {}
+
+    def test_walks_through_every_account_and_explains_usage(self):
+        result = self.wizard("3\n\n\n", FAKE_LOGGED_OUT="2,3")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.token("2"), self.token("3")), (fake_token("2"), fake_token("3")))
+        self.assertEqual(self.logins(), {"2": 1, "3": 1})
+        for text in ("Шаг 3 из 3", "✓ Вход: 2@example.com", "✓ Вход: 3@example.com", "Как пользоваться"):
+            self.assertIn(text, result.stdout)
+        self.assertTrue(ccm.has_ccm_hook(self.box.settings()))
+
+    def test_rerun_skips_accounts_that_are_ready(self):
+        self.wizard("3\n\n\n", FAKE_LOGGED_OUT="2,3")
+        result = self.wizard("\n", FAKE_LOGGED_OUT="2,3")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.logins(), {"2": 1, "3": 1})
+        self.assertEqual(result.stdout.count("Токен уже есть"), 2)
+
+    def test_asks_again_when_the_browser_signs_in_as_main(self):
+        result = self.wizard("2\n\n\n\n", FAKE_LOGGED_OUT="2", FAKE_SAME_EMAIL="2")
+        self.assertIn("уже подключён как аккаунт main", result.stdout)
+        self.assertEqual(self.logins(), {"2": 2})
+        self.assertIn("✓ Вход: 2@example.com", result.stdout)
+        self.assertEqual(self.token("2"), fake_token("2"))
+
+    def test_pasted_token_when_the_screen_shows_none(self):
+        result = self.wizard(f"2\n\n{fake_token('2')}\n", FAKE_LOGGED_OUT="2", FAKE_TOKEN_GARBLED="2")
+        self.assertIn("Не вышло забрать токен", result.stdout)
+        self.assertEqual(self.token("2"), fake_token("2"))
+
+    def test_puts_ccm_on_path_and_uninstall_takes_it_back(self):
+        result = self.wizard("1\n", PATH=os.environ["PATH"], SHELL="/bin/zsh")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        rc = self.box.home / ".zshrc"
+        self.assertIn(f'export PATH="{self.box.bin}:$PATH"', rc.read_text())
+        self.assertIn("Откройте новое окно терминала", result.stdout)
+        self.box.ccm("uninstall")
+        self.assertNotIn(str(self.box.bin), rc.read_text())
+
+
+class InstallScriptTest(SandboxTest):
+    def test_downloads_ccm_and_runs_setup(self):
+        env = self.box.env(CCM_URL=CCM.as_uri())
+        result = subprocess.run(["sh", str(ROOT / "install.sh")], env=env, cwd=str(self.box.work),
+                                capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        installed = self.box.bin / "ccm"
+        self.assertTrue(os.access(installed, os.X_OK))
+        self.assertEqual(installed.read_text(), CCM.read_text())
+        self.assertIn("Дальше: ccm login", result.stdout)
+        self.assertTrue(ccm.has_ccm_hook(self.box.settings()))
 
 
 class UnitTest(unittest.TestCase):
@@ -476,6 +544,13 @@ class UnitTest(unittest.TestCase):
         self.assertIsNone(ccm.exhausted_until({"status": "allowed", "unifiedWindows": windows}, 0.98))
         until = ccm.exhausted_until({"status": "allowed", "isUsingOverage": True, "resetsAt": 99999}, 0.97)
         self.assertLess(until, time.time() + ccm.SHORT_COOLDOWN + 5)
+
+    def test_find_token_joins_wrapped_lines(self):
+        token = fake_token("7")
+        screen = "Your OAuth token (valid for 1 year):\r\n\x1b[33m" + token[:25] + "\r\n" + token[25:] \
+            + "\x1b[39m\r\n\r\n\x1b[2mStore this token securely.\x1b[22m"
+        self.assertEqual(ccm.find_token(screen), token)
+        self.assertIsNone(ccm.find_token("Something went wrong"))
 
     def test_rotation_puts_current_last(self):
         self.assertEqual(ccm.rotation(["main", "2", "3"], "2"), ["3", "main", "2"])

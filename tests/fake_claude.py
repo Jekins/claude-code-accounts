@@ -8,6 +8,10 @@ FAKE_LOGGED_OUT   accounts that are not signed in
 FAKE_NO_TRANSCRIPT accounts whose limited session saved no transcript
 FAKE_UTIL         account=share pairs: the 5h window use the quota probe reports
 FAKE_OVERAGE      accounts whose quota probe reports paid extra usage in use
+FAKE_SAME_EMAIL   accounts whose first `auth login` lands on main's email
+FAKE_TOKEN_GARBLED accounts whose `setup-token` prints no token
+
+`auth login` / `auth logout` keep their result in <FAKE_LOG>.auth.
 
 Background-session commands (daemon, stop, --bg) append to <FAKE_LOG>.bg; a fake daemon
 keeps its pid and account in <FAKE_LOG>.daemon.
@@ -49,6 +53,10 @@ def listed(var):
 
 BG_LOG = Path(os.environ.get("FAKE_LOG", "/dev/null") + ".bg")
 DAEMON = Path(os.environ.get("FAKE_LOG", "/dev/null") + ".daemon")
+
+
+def fake_token(name):
+    return "sk-ant-oat01-" + ("x" + name) * 30
 
 
 def bg_log(**entry):
@@ -100,18 +108,54 @@ if args[:1] == ["--bg"]:
     sys.exit(0)
 
 if args[:1] == ["setup-token"]:
-    print("Your OAuth token: sk-ant-oat01-... (printed here)")
+    if listed("FAKE_TOKEN_GARBLED"):
+        print("Something went wrong")
+        sys.exit(1)
+    token = fake_token(account)
+    # Like Claude Code's screen: colored, wrapped to the window width, a blank line after.
+    wrapped = "\n".join(token[i:i + 30] for i in range(0, len(token), 30))
+    sys.stdout.write("\x1b[32m✔\x1b[39m Long-lived authentication token created\n\n"
+                     "Your OAuth token (valid for 1 year):\n\x1b[33m" + wrapped + "\x1b[39m\n\n"
+                     "\x1b[2mStore this token securely. You won't be able to see it again.\x1b[22m\n")
     sys.exit(0)
 
+AUTH = Path(os.environ.get("FAKE_LOG", "/dev/null") + ".auth")
+
+
+def auth_state():
+    try:
+        return json.loads(AUTH.read_text())
+    except (OSError, ValueError):
+        return {"emails": {}, "logins": {}}
+
+
+
 if args[:2] == ["auth", "status"]:
-    print(json.dumps({
-        "loggedIn": not listed("FAKE_LOGGED_OUT"),
-        "email": f"{account}@example.com",
-        "subscriptionType": "team",
-    }))
+    emails = auth_state()["emails"]
+    if account in emails:
+        email = emails[account]
+    else:
+        email = None if listed("FAKE_LOGGED_OUT") else f"{account}@example.com"
+    print(json.dumps({"loggedIn": email is not None, "email": email, "subscriptionType": "team"}))
+    sys.exit(0)
+
+if args[:2] in (["auth", "login"], ["auth", "logout"]):
+    state = auth_state()
+    if args[1] == "login":
+        count = state["logins"].get(account, 0) + 1
+        state["logins"][account] = count
+        same = listed("FAKE_SAME_EMAIL") and count == 1
+        state["emails"][account] = "main@example.com" if same else f"{account}@example.com"
+    else:
+        state["emails"][account] = None
+    AUTH.write_text(json.dumps(state))
     sys.exit(0)
 
 if "-p" in args:
+    given = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
+    if given and given != fake_token(account):
+        print("Invalid API key", file=sys.stderr)
+        sys.exit(1)
     status = "rejected" if listed("FAKE_REJECT") else "allowed"
     used = dict(p.split("=") for p in os.environ.get("FAKE_UTIL", "").split(",") if "=" in p)
     reset = int(time.time()) + 3600
