@@ -30,14 +30,29 @@ At the end the wizard shows which accounts are connected and briefly explains ho
 ```sh
 ccm              # run instead of claude, with any of its flags
 claude --bg "…"  # start background tasks as usual; they switch accounts on their own
-ccm status       # which accounts are connected and which have run out
+ccm status       # your accounts, their 5h/7d usage and which have run out
+ccm update       # install the latest version of ccm
 ```
 
 After installing, open a new terminal window and restart any Claude Code windows that are already open.
 
-To update `ccm` or connect more accounts, run the install command again. The wizard skips accounts that are already set up.
+To connect more accounts, run the install command again. The wizard skips accounts that are already set up.
 
-To remove: `ccm uninstall` (accounts stay; to remove an account, `ccm remove NAME`).
+## Update
+
+```sh
+ccm update
+```
+
+Once a day `ccm` looks for a new version in the background. When one is out, `ccm status` and `ccm` say so. Claude Code windows that are already open use the new version from their next tool call. Versions before 1.3.0 have no `ccm update`: run the install command once more instead.
+
+## Remove
+
+`ccm uninstall` (accounts stay; to remove an account, `ccm remove NAME`).
+
+## Release a new version
+
+Raise `VERSION` in `ccm` and push to `main`. Within a day, everyone's `ccm status` mentions the new version, and `ccm update` installs it. A push that keeps `VERSION` reaches only new installs.
 
 ---
 
@@ -66,7 +81,8 @@ Background tasks run on the daemon's sign-in, and the daemon has one sign-in: th
 | `ccm setup [N]` | step-by-step setup; the install command runs it too. N is the total number of accounts |
 | `ccm login [NAME]` | signs in to accounts that are not signed in and creates missing tokens; with NAME, signs in to that account again |
 | `ccm token NAME [--remove]` | creates the account's background-task token again, or deletes it |
-| `ccm status [--quota]` | accounts, sign-ins, tokens, which have run out, where background tasks run; `--quota` shows what is left in the 5h/7d windows |
+| `ccm status [--quota]` | accounts, sign-ins, tokens, which have run out, where background tasks run, and 5h/7d usage from the last check; `--quota` checks every account now |
+| `ccm update` | install the latest version of `ccm` |
 | `ccm use NAME` | the next run starts on this account |
 | `ccm as NAME [arguments]` | `claude` under this account only, without switching |
 | `ccm add NAME` / `ccm remove NAME` | add an account with a name of your choice / sign out of it and delete its folder and token |
@@ -91,6 +107,8 @@ Setup without questions (from a script, for example): `python3 ccm setup 4`, the
 | `CCM_SHARE_EXTRA` | more files and folders from `~/.claude` to share |
 | `CCM_HOME` | where accounts, tokens and state are kept (default `~/.claude-accounts`) |
 | `CCM_BIN_DIR` | where `ccm` is installed (default `~/.local/bin`) |
+| `CCM_URL` | where `ccm update` downloads `ccm` from (default: this repository's `main` branch) |
+| `CCM_NO_UPDATE_CHECK=1` | don't look for a new version once a day |
 
 The hooks read `CCM_SWITCH_AT` and `CCM_CHECK_SEC` from the session's environment. For background tasks, set them in the `env` section of `~/.claude/settings.json`.
 

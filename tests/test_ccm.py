@@ -57,7 +57,7 @@ class Sandbox:
         env.update(
             HOME=str(self.home), PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             CCM_BIN_DIR=str(self.bin), CCM_CLAUDE_BIN=str(FAKE), CCM_KILL_DELAY="0.3",
-            FAKE_LOG=str(self.log),
+            CCM_URL=CCM.as_uri(), CCM_NO_UPDATE_CHECK="1", FAKE_LOG=str(self.log),
         )
         env.update(extra)
         return env
@@ -272,11 +272,16 @@ class SwitchTest(SandboxTest):
         self.box.ccm("go", FAKE_LIMIT="main")
         result = self.box.ccm("status", "--quota")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("2@example.com (team)", result.stdout)
-        self.assertIn("ran out, until", result.stdout)
-        self.assertIn("5h 25%", result.stdout)
-        self.assertIn("no token", result.stdout)
-        self.assertIn("background tasks: none running", result.stdout)
+        self.assertIn("2@example.com", result.stdout)
+        self.assertIn("ran out, back at", result.stdout)
+        self.assertRegex(result.stdout, r"5h [█░]{10}  25%")
+        self.assertIn("! no token", result.stdout)
+        self.assertIn("no background tasks running", result.stdout)
+        self.assertNotIn("\x1b[", result.stdout)
+        # Without --quota the usage the last check left behind is shown, with its age.
+        cached = self.box.ccm("status")
+        self.assertRegex(cached.stdout, r"5h [█░]{10}  25% .*just now")
+        self.assertIn("check usage on every account now: ccm status --quota", cached.stdout)
 
 
 class HookTest(SandboxTest):
@@ -510,6 +515,46 @@ class InstallScriptTest(SandboxTest):
         self.assertEqual(installed.read_text(), CCM.read_text())
         self.assertIn("Next: ccm login", result.stdout)
         self.assertTrue(ccm.has_ccm_hook(self.box.settings()))
+
+
+class UpdateTest(SandboxTest):
+    def release(self, version):
+        path = self.box.home / f"ccm-{version}"
+        path.write_text(CCM.read_text().replace(f'VERSION = "{ccm.VERSION}"', f'VERSION = "{version}"'))
+        return path.as_uri()
+
+    def test_update_installs_a_newer_version(self):
+        self.setup_accounts(2)
+        result = self.box.ccm("update", CCM_URL=self.release("99.0.0"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"ccm updated: {ccm.VERSION} → 99.0.0", result.stdout)
+        self.assertIn('VERSION = "99.0.0"', (self.box.bin / "ccm").read_text())
+        self.assertTrue(ccm.has_ccm_hook(self.box.settings()))
+
+    def test_update_keeps_the_latest_version(self):
+        self.setup_accounts(2)
+        result = self.box.ccm("update")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"ccm {ccm.VERSION} is the latest version", result.stdout)
+        self.assertEqual((self.box.bin / "ccm").read_text(), CCM.read_text())
+
+    def test_update_refuses_a_download_that_is_not_ccm(self):
+        self.setup_accounts(2)
+        junk = self.box.home / "junk"
+        junk.write_text("<html>rate limited</html>")
+        result = self.box.ccm("update", CCM_URL=junk.as_uri())
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual((self.box.bin / "ccm").read_text(), CCM.read_text())
+
+    def test_status_mentions_a_newer_version_found_by_the_daily_check(self):
+        self.setup_accounts(2)
+        url = self.release("99.0.0")
+        self.assertEqual(self.box.ccm("status", CCM_URL=url, CCM_NO_UPDATE_CHECK="0").returncode, 0)
+        state = self.box.home / ".claude-accounts" / "state" / "update.json"
+        self.assertTrue(wait_for(lambda: "99.0.0" in (state.read_text() if state.exists() else "")))
+        status = self.box.ccm("status")
+        self.assertIn(f"ccm 99.0.0 is available (you have {ccm.VERSION}): ccm update", status.stdout)
+        self.assertIn("99.0.0 is available", self.box.ccm("version").stdout)
 
 
 class UnitTest(unittest.TestCase):

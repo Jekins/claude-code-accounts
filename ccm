@@ -26,7 +26,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 MAIN = "main"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 TOKEN_RE = re.compile(r"^sk-ant-oat01-[A-Za-z0-9_-]{20,}$")
@@ -198,6 +198,14 @@ def daemon_state_path():
 
 def log_path():
     return state_dir() / "ccm.log"
+
+
+def usage_dir():
+    return state_dir() / "usage"
+
+
+def update_state_path():
+    return state_dir() / "update.json"
 
 
 def tokens_dir():
@@ -642,7 +650,15 @@ def probe(name, claude, timeout=60, token=None):
         if isinstance(event, dict) and event.get("type") == "rate_limit_event" \
                 and isinstance(event.get("rate_limit_info"), dict):
             info = event["rate_limit_info"]
+    if info is not None:
+        with contextlib.suppress(OSError):
+            write_json(usage_dir() / f"{name}.json", {"time": time.time(), "info": info})
     return info
+
+
+def read_usage(name):
+    data = read_json(usage_dir() / f"{name}.json", None)
+    return data if isinstance(data, dict) and isinstance(data.get("info"), dict) else None
 
 
 def _epoch(value):
@@ -952,6 +968,16 @@ def warn_if_not_set_up():
 
 
 def cmd_run(args):
+    check_update_soon()
+    try:
+        return run_sessions(args)
+    finally:
+        latest = newer_version()
+        if latest:
+            say(f"ccm {latest} is available (you have {VERSION}). Update: ccm update")
+
+
+def run_sessions(args):
     claude = claude_bin()
     accounts = list_accounts()
     if len(accounts) < 2:
@@ -1140,6 +1166,7 @@ def cmd_check(argv):
     if until:
         set_mark(name, until, f"check: {quota_text(info)}", "check")
         log(f"check {name}: running out ({quota_text(info)}), until {fmt_time(until)}")
+    check_update_soon()
     return 0
 
 
@@ -1360,7 +1387,7 @@ def live():
 
 
 def paint(text, *styles):
-    if not styles or not sys.stdout.isatty() or os.environ.get("TERM") == "dumb" or "NO_COLOR" in os.environ:
+    if not text or not styles or not sys.stdout.isatty() or os.environ.get("TERM") == "dumb" or "NO_COLOR" in os.environ:
         return text
     return "".join(f"\x1b[{STYLES[s]}m" for s in styles) + text + "\x1b[0m"
 
@@ -1800,7 +1827,8 @@ def wizard(claude, total):
     line(paint("How to use", "bold"))
     for command, meaning in (("ccm", "run it instead of claude: when an account runs out, work carries on with another"),
                              ("claude --bg …", "background tasks as usual: they move by themselves"),
-                             ("ccm status", "which accounts are connected and which have run out")):
+                             ("ccm status", "your accounts, their usage and which have run out"),
+                             ("ccm update", "install the latest version of ccm")):
         line(paint(command.ljust(16), "accent") + meaning, 4)
     print()
     if rc:
@@ -1844,16 +1872,19 @@ def cmd_token(argv):
     return 0 if obtain_token(name, claude_bin(), confirm=False, indent=2) else 1
 
 
-def warn_duplicates(statuses):
+def duplicate_warnings(statuses):
     seen = {}
     for name, status in statuses.items():
         email = status.get("email") if status.get("loggedIn") else None
         if email:
             seen.setdefault(email, []).append(name)
-    for email, names in seen.items():
-        if len(names) > 1:
-            say(f"accounts {', '.join(names)} are signed in as the same {email}: switching between them "
-                f"is pointless. Sign in again: ccm login {names[-1]}")
+    return [f"accounts {', '.join(names)} are signed in as the same {email}: switching between them "
+            f"is pointless. Sign in again: ccm login {names[-1]}" for email, names in seen.items() if len(names) > 1]
+
+
+def warn_duplicates(statuses):
+    for message in duplicate_warnings(statuses):
+        say(message)
 
 
 def _parallel(names, func):
@@ -1870,53 +1901,123 @@ def _parallel(names, func):
     return results
 
 
+def warn(text, indent=2):
+    line(text, indent, paint("!", "warn"))
+
+
+def ago(seconds):
+    if seconds < 90:
+        return "just now"
+    if seconds < 3600:
+        return f"{round(seconds / 60)} min ago"
+    if seconds < 2 * 86400:
+        return f"{round(seconds / 3600)} h ago"
+    return f"{round(seconds / 86400)} days ago"
+
+
+def usage_bar(share, width=10):
+    filled = min(width, max(1 if share > 0 else 0, round(share * width)))
+    color = "err" if share >= switch_at() else "warn" if share >= 0.75 else "ok"
+    return paint("█" * filled, color) + paint("░" * (width - filled), "dim")
+
+
+def usage_line(info, now):
+    """The 5h and 7d windows as bars; a window whose reset time has passed starts afresh, so its old share is not shown."""
+    windows = info.get("unifiedWindows") if isinstance(info.get("unifiedWindows"), dict) else {}
+    parts = []
+    for key, short in (("five_hour", "5h"), ("seven_day", "7d")):
+        window = windows.get(key)
+        if not isinstance(window, dict) or window.get("utilization") is None:
+            continue
+        reset = _epoch(window.get("resetsAt"))
+        if reset and reset <= now:
+            parts.append(f"{short} {paint('░' * 10, 'dim')}    " + paint("–", "dim"))
+            continue
+        share = float(window["utilization"])
+        parts.append(f"{short} {usage_bar(share)} {round(share * 100):>3}%")
+    return "   ".join(parts)
+
+
+def status_badge(name, signed_in):
+    until = limited_until(name)
+    if not signed_in:
+        return paint("✗ not signed in", "err")
+    if until:
+        return paint(f"✗ ran out, back at {fmt_time(until)}", "err")
+    if name != MAIN and not read_token(name):
+        return paint("! no token", "warn")
+    return paint("● ready", "ok")
+
+
+def setup_warnings(accounts):
+    found = []
+    for name in accounts[1:]:
+        items = link_shared(name, create=False)
+        if items:
+            found.append(f"account {name}: not yet shared with the main account: {', '.join(items)} (fixed on the next run)")
+    try:
+        _, data, _ = load_settings()
+        if not has_ccm_hook(data):
+            found.append("settings.json lacks some ccm hooks, so switching may not work. Run: ccm setup")
+        elif data.get("autoContinueAtUsageLimit", True):
+            found.append("\"Continue automatically at usage limit\" is on: Claude Code waits for the reset "
+                         "instead of switching. Run: ccm setup")
+    except CcmError as exc:
+        found.append(str(exc))
+    return found
+
+
 def cmd_status(argv):
     with_quota = "--quota" in argv
     claude = claude_bin()
     accounts = list_accounts()
     current = read_current(accounts)
-    statuses = _parallel(accounts, lambda n: auth_status(n, claude))
-    quotas = {}
-    if with_quota:
-        quotas = _parallel([n for n in accounts if (statuses.get(n) or {}).get("loggedIn")],
-                           lambda n: probe(n, claude))
-    rows = [("", "ACCOUNT", "SIGN-IN", "BACKGROUND", "LIMIT") + (("LEFT",) if with_quota else ())]
-    for name in accounts:
-        status = statuses.get(name) or {}
-        if status.get("loggedIn"):
-            who = f"{status.get('email') or '?'} ({status.get('subscriptionType') or '?'})"
-        else:
-            who = "not signed in"
-        background = "regular sign-in" if name == MAIN else ("token" if read_token(name) else "no token")
-        until = limited_until(name)
-        limit = f"ran out, until {fmt_time(until)}" if until else "-"
-        row = ("*" if name == current else "", name, who, background, limit)
+    check_update_soon()
+    with spinner("Checking usage…" if with_quota else "Checking accounts…", 2):
+        statuses = _parallel(accounts, lambda n: auth_status(n, claude))
+        signed = {n for n in accounts if (statuses.get(n) or {}).get("loggedIn")}
         if with_quota:
-            row += (quota_text(quotas.get(name)),)
-        rows.append(row)
-    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
-    for row in rows:
-        print("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip())
-    print("\n* the next ccm starts on this account")
-    daemon = daemon_account(claude, account_env(MAIN))
+            _parallel(sorted(signed), lambda n: probe(n, claude))
+        daemon = daemon_account(claude, account_env(MAIN))
+    now = time.time()
+    emails = {n: ((statuses[n].get("email") or "?") if n in signed else "—") for n in accounts}
+    name_width = max(len(n) for n in accounts)
+    email_width = max(len(e) for e in emails.values())
+    print()
+    line(paint("✦ ccm", "accent", "bold") + paint(f"  {VERSION} · {len(accounts)} accounts · switches at "
+                                                  f"{round(switch_at() * 100)}% of the 5h or 7d window", "dim"))
+    print()
+    for name in accounts:
+        marker = paint("▸", "accent", "bold") if name == current else " "
+        email = emails[name].ljust(email_width)
+        line(f"{marker} {paint(name.ljust(name_width), 'bold')}  {email if name in signed else paint(email, 'dim')}  "
+             f"{status_badge(name, name in signed)}")
+        indent = 4 + name_width + 2
+        if name not in signed:
+            hint(f"sign in: ccm login {name}", indent)
+            continue
+        usage = read_usage(name)
+        if usage:
+            line(usage_line(usage["info"], now) + paint(f"   {ago(now - float(usage.get('time') or 0))}", "dim"), indent)
+        else:
+            hint("usage not checked yet", indent)
+        if name != MAIN and not read_token(name):
+            hint(f"background tasks will not move here: ccm token {name}", indent)
+    print()
+    hint(" · ".join([f"▸ the next ccm starts on {current}",
+                     f"background tasks run on {daemon}" if daemon else "no background tasks running"]))
+    if not with_quota:
+        hint("check usage on every account now: ccm status --quota")
     waiting = len(load_queue())
-    print(f"background tasks: {'on account ' + daemon if daemon else 'none running'}"
-          + (f"; waiting to move: {waiting} (log: {log_path()})" if waiting else ""))
-    print(f"switches at {round(switch_at() * 100)}% of the 5h or 7d window (CCM_SWITCH_AT)")
-    warn_duplicates(statuses)
-    for name in accounts[1:]:
-        items = link_shared(name, create=False)
-        if items:
-            say(f"account {name}: not yet shared with the main account: {', '.join(items)} (fixed on the next run)")
-    try:
-        _, data, _ = load_settings()
-        if not has_ccm_hook(data):
-            say("settings.json lacks some ccm hooks, so switching may not work. Run: ccm setup")
-        elif data.get("autoContinueAtUsageLimit", True):
-            say("\"Continue automatically at usage limit\" is on: Claude Code waits for the reset instead of switching. "
-                "Run: ccm setup")
-    except CcmError as exc:
-        say(str(exc))
+    if waiting:
+        warn(f"background tasks waiting to move: {waiting} (log: {log_path()})")
+    for message in duplicate_warnings(statuses) + setup_warnings(accounts):
+        warn(message)
+    latest = newer_version()
+    if latest:
+        line(paint(f"ccm {latest} is available (you have {VERSION}): ", "accent") + paint("ccm update", "accent", "bold"),
+             2, paint("↑", "accent", "bold"))
+    print()
     return 0
 
 
@@ -2036,6 +2137,7 @@ HELP = f"""ccm {VERSION}: Claude Code on several accounts
   ccm as NAME [arguments]     claude under NAME only, without switching
   ccm add NAME / remove NAME  add an account with a name of your choice / sign out of it and remove it
   ccm sync                    copy MCP servers and project settings from the main account to the others
+  ccm update                  install the latest version of ccm
   ccm uninstall               remove the hooks and ccm; accounts stay
 
 Background tasks (claude --bg) start as usual: when an account runs out, ccm restarts the
@@ -2052,7 +2154,106 @@ def cmd_help(_argv):
 
 
 def cmd_version(_argv):
-    print(VERSION)
+    latest = newer_version()
+    print(VERSION + (f" ({latest} is available: ccm update)" if latest else ""))
+    return 0
+
+
+DEFAULT_URL = "https://raw.githubusercontent.com/Jekins/claude-code-accounts/main/ccm"
+INSTALL_COMMAND = "curl -fsSL https://raw.githubusercontent.com/Jekins/claude-code-accounts/main/install.sh | sh"
+UPDATE_EVERY = 24 * 3600
+
+
+def version_key(version):
+    try:
+        return tuple(int(part) for part in str(version).split("."))
+    except ValueError:
+        return ()
+
+
+def version_in(source):
+    found = re.search(r'^VERSION = "([0-9][0-9.]*)"$', source or "", re.M)
+    return found.group(1) if found else None
+
+
+def download_ccm(timeout=20):
+    """The latest ccm source from CCM_URL (default: the repository's main branch), or None."""
+    url = os.environ.get("CCM_URL") or DEFAULT_URL
+    try:
+        out = subprocess.run(["curl", "-fsSL", "--max-time", str(timeout), url], capture_output=True,
+                             timeout=timeout + 10, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    source = out.stdout.decode("utf-8", errors="replace") if out.returncode == 0 else ""
+    return source if version_in(source) and "ccm - Claude Code on several" in source else None
+
+
+def newer_version():
+    """The newer version the last daily check found, or None."""
+    data = read_json(update_state_path(), {})
+    latest = data.get("latest") if isinstance(data, dict) else None
+    return latest if latest and version_key(latest) > version_key(VERSION) else None
+
+
+def check_update_soon():
+    """Looks for a new version in the background, at most once a day."""
+    if os.environ.get("CCM_NO_UPDATE_CHECK") == "1":
+        return
+    path = update_state_path()
+    data = read_json(path, {})
+    data = data if isinstance(data, dict) else {}
+    with contextlib.suppress(TypeError, ValueError):
+        if time.time() - float(data.get("checked") or 0) < UPDATE_EVERY:
+            return
+    with contextlib.suppress(OSError):
+        write_json(path, dict(data, checked=time.time()))
+        spawn_ccm("check-update")
+
+
+def cmd_check_update(_argv):
+    """Internal: records the version on the main branch for `ccm status` and `ccm`."""
+    latest = version_in(download_ccm())
+    if not latest:
+        return 1
+    data = read_json(update_state_path(), {})
+    write_json(update_state_path(), dict(data if isinstance(data, dict) else {}, checked=time.time(), latest=latest))
+    return 0
+
+
+def cmd_update(_argv):
+    installed = bin_dir() / "ccm"
+    if not installed.is_file():
+        die(f"ccm is not installed in {bin_dir()}. Install it: {INSTALL_COMMAND}")
+    with spinner("Looking for a new version…"):
+        source = download_ccm()
+    if not source:
+        die("could not download ccm. Check your internet connection and try again")
+    latest = version_in(source)
+    write_json(update_state_path(), {"checked": time.time(), "latest": latest})
+    current = version_in(installed.read_text(errors="replace")) or "?"
+    if version_key(latest) <= version_key(current):
+        done(f"ccm {current} is the latest version")
+        return 0
+    try:
+        compile(source, str(installed), "exec")
+    except SyntaxError:
+        die("the downloaded ccm is damaged. Try again later")
+    tmp = installed.with_name(".ccm.update")
+    tmp.write_text(source)
+    os.chmod(tmp, 0o755)
+    os.replace(str(tmp), str(installed))
+    # The new version brings its own hooks and account layout.
+    code = subprocess.call([sys.executable, str(installed), "refresh"])
+    done(f"ccm updated: {current} → {paint(latest, 'bold')}")
+    return code
+
+
+def cmd_refresh(_argv):
+    """Internal, run by `ccm update` from the new version: installs its hooks and shared entries."""
+    _, changed = install_hooks()
+    prepare_accounts(list_accounts()[1:])
+    if changed:
+        warn("Claude Code settings changed: restart open Claude Code windows to pick them up.")
     return 0
 
 
@@ -2060,7 +2261,8 @@ COMMANDS = {
     "setup": cmd_setup, "login": cmd_login, "status": cmd_status, "use": cmd_use, "as": cmd_as,
     "add": cmd_add, "remove": cmd_remove, "sync": cmd_sync, "uninstall": cmd_uninstall,
     "token": cmd_token, "hook": cmd_hook, "check": cmd_check, "rotate": cmd_rotate,
-    "help": cmd_help, "version": cmd_version,
+    "help": cmd_help, "version": cmd_version, "update": cmd_update, "check-update": cmd_check_update,
+    "refresh": cmd_refresh,
 }
 
 
