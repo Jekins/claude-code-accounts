@@ -44,6 +44,8 @@ To connect more accounts, run the install command again. The wizard skips accoun
 
 Type `/ccm` in any Claude Code session, even while Claude is working: like `/usage`, it does not wait for the turn to end. A panel opens over the prompt, checks every account in a few seconds and shows each one's sign-in and 5h/7d usage, with `← this session` next to the account the session runs on. Esc closes it. Nothing of it goes into the conversation. In the fullscreen layout the panel docks beside the conversation, as wide as its content; `ctrl+x ←` and `ctrl+x →` widen and narrow it, and Claude Code then keeps that width for every plugin panel.
 
+To move the session to another account, click `[ switch ]` next to it (or Tab to it and press Enter). `ccm` closes Claude Code and opens the same session on that account, with its history; the account it leaves is not marked as run out. While Claude is working, the first press only warns that the move stops the turn, and a second press within 10 seconds moves. This works in sessions started with `ccm`. In any other session the button reads `[ use next ]` and makes the account the one the next `ccm` starts on. As with any move, the first reply on the new account reads the whole context again.
+
 `/ccm` is a small Claude Code plugin that `ccm` writes to `~/.claude/skills/ccm`. Claude Code loads it by itself, in every account. Restart Claude Code windows that were open during setup.
 
 To see the usage all the time instead, at the bottom of every session:
@@ -102,7 +104,8 @@ Background tasks run on the daemon's sign-in, and the daemon has one sign-in: th
 | `ccm login [NAME]` | signs in to accounts that are not signed in and creates missing tokens; with NAME, signs in to that account again |
 | `ccm token NAME [--remove]` | creates the account's background-task token again, or deletes it |
 | `ccm status [--quota]` | accounts, sign-ins, tokens, which have run out, where background tasks run, and 5h/7d usage from the last check; `--quota` checks every account now |
-| `/ccm` (inside Claude Code) | a panel with every account and its usage, checked now, even while Claude works; Esc closes it |
+| `/ccm` (inside Claude Code) | a panel with every account and its usage, checked now, even while Claude works, and a button to move the session to another account; Esc closes it |
+| `ccm switch NAME` | inside a session started with `ccm`: move it to this account now; elsewhere, the same as `ccm use NAME` |
 | `ccm statusline on` / `off` | always show every account's usage at the bottom of Claude Code sessions / put your status line back |
 | `ccm update` | install the latest version of `ccm` |
 | `ccm use NAME` | the next run starts on this account |

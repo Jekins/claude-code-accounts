@@ -26,7 +26,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "1.6.3"
+VERSION = "1.7.0"
 MAIN = "main"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 TOKEN_RE = re.compile(r"^sk-ant-oat01-[A-Za-z0-9_-]{20,}$")
@@ -826,7 +826,7 @@ def restore_tty():
 
 
 def run_session(cmd, env, run_path):
-    """Runs Claude Code in the foreground; returns (exit code, whether it stopped at a usage limit)."""
+    """Runs Claude Code in the foreground; returns (exit code, whether the session asked to move)."""
     with contextlib.suppress(FileNotFoundError):
         run_path.unlink()
     proc = subprocess.Popen(cmd, env=env)
@@ -1012,32 +1012,45 @@ def run_sessions(args):
             env["CCM_WRAPPER_PID"] = str(wrapper_pid)
             env["CCM_ACCOUNT"] = account
             started = time.monotonic()
-            code, limited = run_session([claude] + session_args, env, run_path)
-            if not limited:
+            code, moving = run_session([claude] + session_args, env, run_path)
+            if not moving:
                 return code
             record = read_json(run_path, {}) or {}
             with contextlib.suppress(FileNotFoundError):
                 run_path.unlink()
-            session.mark_limited(account, str(record.get("message") or "usage limit"))
+            wanted = record.get("to")
+            chosen = wanted if wanted in accounts and wanted != account else None
+            if not chosen:
+                session.mark_limited(account, str(record.get("message") or "usage limit"))
             session_id = record.get("session_id")
             if not session_id:
                 say(f"account {account} ran out, but the session id is unknown. Continue with: ccm --continue")
                 return code
-            quick_fails = quick_fails + 1 if time.monotonic() - started < 90 else 0
-            if quick_fails > 2 * len(accounts):
-                say(f"the session stops at once on every account; giving up. To continue later: ccm --resume {session_id}")
-                return code
-            following = session.next_account(account, session_id)
-            if following is None:
-                return code
+            if chosen:
+                quick_fails = 0
+                following = chosen
+            else:
+                quick_fails = quick_fails + 1 if time.monotonic() - started < 90 else 0
+                if quick_fails > 2 * len(accounts):
+                    say(f"the session stops at once on every account; giving up. To continue later: ccm --resume {session_id}")
+                    return code
+                following = session.next_account(account, session_id)
+                if following is None:
+                    return code
             if carried is None:
                 carried = carry_flags(args, option_arity(claude))
             transcript = record.get("transcript")
-            if transcript and not os.path.exists(transcript):
+            if chosen and not (transcript and os.path.exists(transcript)):
+                session_args = list(carried)
+                say(f"nothing was saved in this session yet, so a new one opens on {session.label(following)}.")
+            elif transcript and not os.path.exists(transcript):
                 # Claude Code saves no transcript for a session whose only turn failed.
                 session_args = list(carried)
                 say(f"{session.label(account)} ran out before the first message was saved. Opening "
                     f"a new session on {session.label(following)}: send your request again.")
+            elif chosen:
+                session_args = carried + ["--resume", session_id]
+                say(f"Moving this session to {session.label(following)}.")
             else:
                 session_args = carried + ["--resume", session_id, resume_prompt()]
                 say(f"{session.label(account)} ran out. Continuing on {session.label(following)}.")
@@ -1071,6 +1084,15 @@ def hook_session(payload):
     return None
 
 
+def wrapped_session():
+    """(wrapper pid, account) when this process runs right under a Claude Code session ccm started."""
+    wrapper = os.environ.get("CCM_WRAPPER_PID", "")
+    account = os.environ.get("CCM_ACCOUNT", "")
+    if not (wrapper.isdigit() and NAME_RE.match(account) and os.environ.get("CLAUDE_CODE_SESSION_ID")):
+        return None
+    return (int(wrapper), account) if fired_by_wrapped_claude(int(wrapper)) else None
+
+
 def spawn_ccm(*args):
     """Runs `ccm ARGS` detached, logging to state/ccm.log, so the hook returns at once."""
     path = log_path()
@@ -1096,23 +1118,28 @@ def check_soon(name):
     spawn_ccm("check", name)
 
 
+def hand_to_wrapper(wrapper, record):
+    """Asks the ccm wrapper to move its session; False when a move is already under way."""
+    path = run_file(wrapper)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w") as f:
+        json.dump(record, f)
+    return True
+
+
 def record_for_wrapper(wrapper, account, payload):
-    record = {
+    hand_to_wrapper(wrapper, {
         "account": account,
         "session_id": payload.get("session_id"),
         "transcript": payload.get("transcript_path"),
         "cwd": payload.get("cwd"),
         "message": str(payload.get("last_assistant_message") or "")[:300],
         "time": time.time(),
-    }
-    path = run_file(wrapper)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        return
-    with os.fdopen(fd, "w") as f:
-        json.dump(record, f)
+    })
 
 
 def queue_bg_session(account, payload):
@@ -2012,6 +2039,7 @@ def status_report(argv):
     claude = claude_bin()
     accounts = list_accounts()
     current = read_current(accounts)
+    wrapped = wrapped_session()
     check_update_soon()
     with spinner("Checking usage…" if with_quota else "Checking accounts…", 2):
         statuses = _parallel(accounts, lambda n: auth_status(n, claude))
@@ -2036,12 +2064,15 @@ def status_report(argv):
             "name": name, "email": (statuses[name].get("email") or "?") if name in signed else None,
             "signedIn": name in signed, "badge": badge, "tone": tone, "here": name == here, "next": name == current,
             "windows": windows, "age": ago(now - float(usage.get("time") or 0)) if windows else None, "notes": notes,
+            # What `ccm switch` would do with it: move this session there, or start the next ccm there.
+            "switchable": name in signed and limited_until(name) is None and name != (wrapped[1] if wrapped else current),
         })
     warnings = []
     waiting = len(load_queue())
     if waiting:
         warnings.append(f"background tasks waiting to move: {waiting} (log: {log_path()})")
     return {"version": VERSION, "switchAt": switch_at(), "quota": with_quota, "accounts": rows, "next": current,
+            "move": "session" if wrapped else "next",
             "daemon": daemon, "warnings": warnings + duplicate_warnings(statuses) + setup_warnings(accounts),
             "update": newer_version()}
 
@@ -2108,6 +2139,37 @@ def cmd_use(argv):
         die("usage: ccm use NAME")
     write_current(require_account(argv[0]))
     say(f"the next ccm starts on account {argv[0]}")
+    return 0
+
+
+def cmd_switch(argv):
+    """Inside a session ccm started: moves it to NAME now (the /ccm panel's buttons). Elsewhere: as `ccm use`."""
+    if len(argv) != 1:
+        die("usage: ccm switch NAME")
+    name = require_account(argv[0])
+    until = limited_until(name)
+    if until:
+        die(f"account {name} has run out until {fmt_time(until)}")
+    if not auth_status(name, claude_bin()).get("loggedIn"):
+        die(f"account {name} is not signed in: ccm login {name}")
+    found = wrapped_session()
+    if found is None:
+        write_current(name)
+        say(f"this session was not started with ccm, so it stays where it is; the next ccm starts on {name}")
+        return 0
+    wrapper, account = found
+    if name == account:
+        say(f"this session already runs on {name}")
+        return 0
+    session_id = os.environ["CLAUDE_CODE_SESSION_ID"]
+    saved = sorted((main_dir() / "projects").glob(f"*/{session_id}.jsonl")) if re.fullmatch(r"[\w-]+", session_id) else []
+    if not hand_to_wrapper(wrapper, {
+        "account": account, "to": name, "session_id": session_id,
+        "transcript": str(saved[0]) if saved else None, "cwd": os.getcwd(), "time": time.time(),
+    }):
+        die("this session is already moving to another account")
+    log_file(f"switch: session {session_id[:8]} moves from {account} to {name}")
+    say(f"moving this session to {name}: Claude Code reopens it there in a moment")
     return 0
 
 
@@ -2203,6 +2265,7 @@ HELP = f"""ccm {VERSION}: Claude Code on several accounts
   ccm token NAME [--remove]   create NAME's background-task token again, or delete it
   ccm status [--quota]        accounts, sign-ins, tokens, limits; --quota: what is left in the 5h/7d windows
   ccm use NAME                the next ccm starts on NAME
+  ccm switch NAME             move this session to NAME now (inside a session started with ccm)
   ccm as NAME [arguments]     claude under NAME only, without switching
   ccm add NAME / remove NAME  add an account with a name of your choice / sign out of it and remove it
   ccm sync                    copy MCP servers and project settings from the main account to the others
@@ -2390,7 +2453,7 @@ import type { CcmAccount, CcmReport, CcmView, CcmWindow } from '../types'
 const CCM = __CCM__
 const PANE = 'ccm'
 // The tag changes with the report's shape, so a newer plugin never draws an older report.
-const view = atom({ plugin: 'ccm', key: 'view' } as const, { phase: 'idle' } as CcmView, { shape: 'view-1' })
+const view = atom({ plugin: 'ccm', key: 'view' } as const, { phase: 'idle' } as CcmView, { shape: 'view-2' })
 const TONE = { ok: 'success', warn: 'warning', err: 'error', dim: 'inactive' } as const
 const HERE = '   ← this session'
 
@@ -2413,6 +2476,12 @@ const nextLine = (report: CcmReport) => `▸ the next ccm starts on ${report.nex
 const daemonLine = (report: CcmReport) =>
   report.daemon ? `background tasks run on ${report.daemon}` : 'no background tasks running'
 const updateLine = (version: string) => `↑ ccm ${version} is available: ccm update`
+const switchLabel = (report: CcmReport) => (report.move === 'session' ? 'switch' : 'use next')
+const KEYS_HINT = 'Esc to close · Tab, Enter: switch'
+const ARMED_MS = 10_000
+// What the session is doing, kept from its events: `$.session.info()` may not say while a turn runs.
+let status: 'busy' | 'waiting' | 'idle' = 'idle'
+let isTurnRunning = false
 
 // The dock beside a fullscreen transcript opens as wide as the longest line of the one-column layout.
 function paneColumns(report?: CcmReport) {
@@ -2424,12 +2493,14 @@ function paneColumns(report?: CcmReport) {
     ...report.warnings.map(warning => warning.length + 2),
     report.update ? updateLine(report.update).length : 0,
     ...report.accounts.flatMap(account => [
-      2 + account.name.length + 3 + account.badge.length + (account.here ? HERE.length : 0),
+      2 + account.name.length + 3 + account.badge.length + (account.here ? HERE.length : 0)
+        + (account.switchable ? 3 + switchLabel(report).length + 4 : 0),
       2 + (account.email ?? '—').length,
       2 + 20,
       2 + (account.age ?? '').length,
       ...account.notes.map(note => 2 + note.length),
     ]),
+    report.accounts.some(account => account.switchable) ? KEYS_HINT.length : 0,
   ]
   // A spare pair of cells, so a glyph a terminal draws wider does not wrap a line.
   return Math.min(60, Math.max(30, ...widths) + 2)
@@ -2442,15 +2513,16 @@ function openPane($: EngineInterface, size: Size) {
   return $.ui.open({ id: PANE, title: 'ccm accounts', focus: true, closeOnEscape: true, holdToasts: true, ...size })
 }
 
-async function check($: EngineInterface, env: Record<string, string>, size: Size) {
+async function check($: EngineInterface, env: Record<string, string>, size: Size, quota = true, notice?: string) {
   let next: CcmView
   try {
-    const { exitCode, stdout, stderr } = await $.process.run([CCM, 'status', '--quota', '--here', '--json'], {
+    const argv = [CCM, 'status', ...(quota ? ['--quota'] : []), '--here', '--json']
+    const { exitCode, stdout, stderr } = await $.process.run(argv, {
       env,
       timeoutMs: 120_000,
     })
     next = exitCode === 0
-      ? { phase: 'ready', report: JSON.parse(stdout) as CcmReport }
+      ? { phase: 'ready', report: JSON.parse(stdout) as CcmReport, notice }
       : { phase: 'failed', error: (stderr || stdout).trim() || `ccm status ended with code ${exitCode}` }
   } catch (error) {
     next = { phase: 'failed', error: `ccm did not run: ${String(error)}` }
@@ -2474,6 +2546,43 @@ async function textStatus($: EngineInterface, env: Record<string, string>) {
   }
 }
 
+const said = (text: string) => text.trim().replace(/^\[ccm\] /gm, '')
+
+// A press on an account's button: `ccm switch` moves a session ccm started, or makes the account the next start.
+async function press($: EngineInterface, account: CcmAccount, report: CcmReport) {
+  const state = await read($, view)
+  if (state.phase === 'checking' || state.phase === 'moving') return
+  const name = account.name
+  if (report.move === 'session') {
+    const told = (await $.session.info()).state?.status
+    const isWorking = isTurnRunning || status !== 'idle' || (told !== undefined && told !== 'idle')
+    const isArmed = state.armed?.name === name && state.armed.until > Date.now()
+    if (isWorking && !isArmed) {
+      const notice = `Claude is working: press switch on ${name} again to stop it and move there`
+      await update($, view, (old): CcmView => ({ ...old, armed: { name, until: Date.now() + ARMED_MS }, notice }))
+      return
+    }
+  }
+  const moving = report.move === 'session' ? `Moving this session to ${name}…` : `Making ${name} the next start…`
+  await update($, view, (old): CcmView => ({ phase: 'moving', report: old.report, notice: moving }))
+  const env = await childEnv($, true)
+  let outcome: { exitCode: number; stdout: string; stderr: string }
+  try {
+    outcome = await $.process.run([CCM, 'switch', name], { env, timeoutMs: 60_000 })
+  } catch (error) {
+    outcome = { exitCode: 1, stdout: '', stderr: `ccm did not run: ${String(error)}` }
+  }
+  const message = said(outcome.stderr || outcome.stdout)
+  if (outcome.exitCode !== 0) {
+    await update($, view, (old): CcmView => ({ phase: 'failed', report: old.report, error: message || 'ccm switch failed' }))
+  } else if (report.move === 'session') {
+    // The ccm wrapper closes Claude Code in a moment and reopens the session on the account.
+    await update($, view, (old): CcmView => ({ ...old, notice: message || moving }))
+  } else {
+    await check($, env, sizeOf(report), false, message)
+  }
+}
+
 function filled(share: number) {
   return Math.min(10, Math.max(share > 0 ? 1 : 0, Math.round(share * 10)))
 }
@@ -2485,6 +2594,19 @@ export const register: Register = on => {
       description: 'Every ccm account: its sign-in and 5h/7d usage, checked now',
       immediate: true,
     })
+    return next(e)
+  })
+
+  on('session.state', ($, e, next) => {
+    status = e.status
+    return next(e)
+  })
+  on('turn.start', ($, e, next) => {
+    if (e.agentId === undefined) isTurnRunning = true
+    return next(e)
+  })
+  on('turn.complete', ($, e, next) => {
+    if (e.agentId === undefined) isTurnRunning = false
     return next(e)
   })
 
@@ -2504,13 +2626,15 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text } = $.ui.resolve(e)
+    const { Box, Text, Button } = $.ui.resolve(e)
     const state = await read($, view)
     const report = state.report
+    const canSwitch = report?.accounts.some(account => account.switchable) === true
     const status =
       state.phase === 'checking' ? <Text color="claude">Checking every account…</Text>
       : state.phase === 'failed' ? <Text color="error">{state.error ?? 'ccm failed'}</Text>
-      : <Text dimColor>Esc to close</Text>
+      : state.notice ? <Text color={state.armed ? 'warning' : 'claude'}>{state.notice}</Text>
+      : <Text dimColor>{canSwitch ? KEYS_HINT : 'Esc to close'}</Text>
     if (!report) {
       return (
         <Box flexDirection="column">
@@ -2559,6 +2683,11 @@ export const register: Register = on => {
             )}
             <Text color={TONE[account.tone]}>{account.badge}</Text>
             {account.here && <Text color="claude">{HERE}</Text>}
+            {account.switchable && (
+              <Box marginLeft={3}>
+                <Button key={`switch-${account.name}`} label={switchLabel(report)} onPress={() => press($, account, report)} />
+              </Box>
+            )}
           </Box>
           {!isWide && (
             <Box marginLeft={2}>
@@ -2608,6 +2737,7 @@ export type CcmAccount = {
   badge: string
   tone: CcmTone
   here: boolean
+  switchable: boolean
   next: boolean
   windows: CcmWindow[]
   age: string | null
@@ -2619,11 +2749,18 @@ export type CcmReport = {
   quota: boolean
   accounts: CcmAccount[]
   next: string
+  move: 'session' | 'next'
   daemon: string | null
   warnings: string[]
   update: string | null
 }
-export type CcmView = { phase: 'idle' | 'checking' | 'ready' | 'failed'; report?: CcmReport; error?: string }
+export type CcmView = {
+  phase: 'idle' | 'checking' | 'ready' | 'failed' | 'moving'
+  report?: CcmReport
+  error?: string
+  notice?: string
+  armed?: { name: string; until: number }
+}
 
 declare module 'claude-code' {
   interface PluginState {
@@ -2793,7 +2930,7 @@ def cmd_refresh(_argv):
 
 
 COMMANDS = {
-    "setup": cmd_setup, "login": cmd_login, "status": cmd_status, "use": cmd_use, "as": cmd_as,
+    "setup": cmd_setup, "login": cmd_login, "status": cmd_status, "use": cmd_use, "switch": cmd_switch, "as": cmd_as,
     "add": cmd_add, "remove": cmd_remove, "sync": cmd_sync, "uninstall": cmd_uninstall,
     "token": cmd_token, "hook": cmd_hook, "check": cmd_check, "rotate": cmd_rotate,
     "help": cmd_help, "version": cmd_version, "update": cmd_update, "check-update": cmd_check_update,

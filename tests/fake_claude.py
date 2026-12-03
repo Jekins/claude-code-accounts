@@ -10,6 +10,7 @@ FAKE_UTIL         account=share pairs: the 5h window use the quota probe reports
 FAKE_OVERAGE      accounts whose quota probe reports paid extra usage in use
 FAKE_SAME_EMAIL   accounts whose first `auth login` lands on main's email
 FAKE_TOKEN_GARBLED accounts whose `setup-token` prints no token
+FAKE_SWITCH       account=target pairs: the session runs `ccm switch target`, as /ccm's button does
 
 `auth login` / `auth logout` keep their result in <FAKE_LOG>.auth.
 
@@ -183,6 +184,20 @@ with open(os.environ["FAKE_LOG"], "a") as log:
 if listed("FAKE_SUSPEND"):
     # Ctrl+Z in Claude Code stops only its own process.
     os.kill(os.getpid(), signal.SIGSTOP)
+
+switch = dict(p.split("=") for p in os.environ.get("FAKE_SWITCH", "").split(",") if "=" in p)
+if account in switch:
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    saved = os.path.join(config_dir or os.path.expanduser("~/.claude"), "projects", "fake", f"sess-{account}.jsonl")
+    os.makedirs(os.path.dirname(saved), exist_ok=True)
+    open(saved, "a").close()
+    # The plugin runs `ccm switch` as a child of the session's Claude Code.
+    done = subprocess.run([sys.executable, str(Path(__file__).resolve().parent.parent / "ccm"), "switch", switch[account]],
+                          env=dict(os.environ, CLAUDE_CODE_SESSION_ID=f"sess-{account}"), capture_output=True, text=True)
+    with open(os.environ["FAKE_LOG"] + ".switch", "a") as out:
+        out.write(done.stderr)
+    time.sleep(10)
+    sys.exit(0)
 
 if not listed("FAKE_LIMIT"):
     sys.exit(0)

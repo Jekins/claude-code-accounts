@@ -185,7 +185,8 @@ class SetupTest(SandboxTest):
         root = self.box.home / ".claude" / "skills" / "ccm"
         module = (root / "hooks" / "register.tsx").read_text()
         self.assertIn(json.dumps(str(self.box.bin / "ccm")), module)
-        self.assertIn("'status', '--quota', '--here', '--json'", module)
+        self.assertIn("'status', ...(quota ? ['--quota'] : []), '--here', '--json'", module)
+        self.assertIn("[CCM, 'switch', name]", module)
         self.assertIn("closeOnEscape: true", module)
         # Full blocks on the 5h and 7d rows merge into one rectangle; line glyphs keep the bars apart.
         self.assertIn("━", module)
@@ -251,6 +252,31 @@ class SwitchTest(SandboxTest):
         self.assertEqual(list((state / "run").iterdir()), [])
         cfg = json.loads((self.box.account("2") / ".claude.json").read_text())
         self.assertTrue(cfg["projects"][str(self.box.work)]["hasTrustDialogAccepted"])
+
+    def test_switch_moves_the_session_to_the_chosen_account(self):
+        self.setup_accounts(3)
+        result = self.box.ccm("--model", "opus", "fix the bug", FAKE_SWITCH="main=3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        launches = self.box.launches()
+        self.assertEqual([x["account"] for x in launches], ["main", "3"])
+        # The person picked the account: no "Continue…" prompt, and main is not marked as run out.
+        self.assertEqual(launches[1]["args"], ["--model", "opus", "--resume", "sess-main"])
+        self.assertIn("Moving this session to 3", result.stderr)
+        self.assertIn("moving this session to 3", Path(str(self.box.log) + ".switch").read_text())
+        self.assertIsNone(self.box.mark("main"))
+        self.assertEqual((self.box.state() / "current").read_text().strip(), "3")
+        self.assertEqual(list((self.box.state() / "run").iterdir()), [])
+
+    def test_switch_outside_a_ccm_session_sets_the_next_start(self):
+        self.setup_accounts(3)
+        result = self.box.ccm("switch", "3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("the next ccm starts on 3", result.stderr)
+        self.assertEqual((self.box.state() / "current").read_text().strip(), "3")
+        refused = self.box.ccm("switch", "2", FAKE_LOGGED_OUT="2")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("not signed in", refused.stderr)
+        self.assertEqual((self.box.state() / "current").read_text().strip(), "3")
 
     def test_session_without_transcript_starts_fresh_on_next_account(self):
         self.setup_accounts(2)
@@ -331,6 +357,9 @@ class SwitchTest(SandboxTest):
         self.assertEqual(accounts["2"]["windows"], [{"label": "5h", "used": 0.25, "level": "ok"},
                                                     {"label": "7d", "used": 0.5, "level": "ok"}])
         self.assertEqual(accounts["2"]["email"], "2@example.com")
+        # Outside a session ccm started, a button makes the account the next start: not the next one, not a used-up one.
+        self.assertEqual(report["move"], "next")
+        self.assertEqual([accounts[n]["switchable"] for n in ("main", "2", "3")], [False, False, True])
 
     def test_status_quota_marks_an_account_at_the_switch_point(self):
         self.setup_accounts(3)
