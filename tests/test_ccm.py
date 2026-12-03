@@ -329,6 +329,15 @@ class SwitchTest(SandboxTest):
                                                     {"label": "7d", "used": 0.5, "level": "ok"}])
         self.assertEqual(accounts["2"]["email"], "2@example.com")
 
+    def test_status_quota_marks_an_account_at_the_switch_point(self):
+        self.setup_accounts(3)
+        result = self.box.ccm("status", "--quota", "--json", FAKE_UTIL="3=0.98")
+        accounts = {account["name"]: account for account in json.loads(result.stdout)["accounts"]}
+        self.assertIn("ran out, back at", accounts["3"]["badge"])
+        self.assertNotIn("ran out", accounts["2"]["badge"])
+        # Switching reads the same mark, so it skips account 3.
+        self.assertIn("ran out, back at", self.box.ccm("status").stdout)
+
     def test_status_from_claude_code_marks_the_session_account(self):
         self.setup_accounts(3)
         result = self.box.ccm("status", "--here", CLAUDE_CONFIG_DIR=str(self.box.account("2")), CCM_COLOR="1")

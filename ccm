@@ -26,7 +26,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 MAIN = "main"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 TOKEN_RE = re.compile(r"^sk-ant-oat01-[A-Za-z0-9_-]{20,}$")
@@ -1161,17 +1161,22 @@ def cmd_check(argv):
     """Internal: asks one account for its quota and marks it used up at the switch point."""
     if len(argv) != 1 or not NAME_RE.match(argv[0]):
         return 2
-    name = argv[0]
-    info = probe(name, claude_bin())
+    info = check_account(argv[0], claude_bin())
+    check_update_soon()
+    return 0 if info is not None else 1
+
+
+def check_account(name, claude):
+    """Asks the account for its quota and marks it used up at the switch point, as switching reads it."""
+    info = probe(name, claude)
     if info is None:
         log(f"check {name}: no answer")
-        return 1
+        return None
     until = exhausted_until(info)
     if until:
         set_mark(name, until, f"check: {quota_text(info)}", "check")
         log(f"check {name}: running out ({quota_text(info)}), until {fmt_time(until)}")
-    check_update_soon()
-    return 0
+    return info
 
 
 # ---------------------------------------------------------------- background sessions
@@ -2004,7 +2009,7 @@ def status_report(argv):
         statuses = _parallel(accounts, lambda n: auth_status(n, claude))
         signed = {n for n in accounts if (statuses.get(n) or {}).get("loggedIn")}
         if with_quota:
-            _parallel(sorted(signed), lambda n: probe(n, claude))
+            _parallel(sorted(signed), lambda n: check_account(n, claude))
         daemon = daemon_account(claude, account_env(MAIN))
     now = time.time()
     rows = []
