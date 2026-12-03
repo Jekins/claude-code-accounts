@@ -1,148 +1,148 @@
-# ccm — Claude Code на нескольких аккаунтах
+# ccm — Claude Code on several accounts
 
-У вас несколько аккаунтов Claude? `ccm` сам переключает Claude Code на следующий аккаунт, когда у текущего кончается лимит. Работа продолжается с того же места, в том числе фоновые задачи (`claude --bg`). Переключение происходит до платной доплаты, на неё `ccm` не рассчитывает.
+Have more than one Claude account? `ccm` moves Claude Code to the next account when the current one runs out of usage. Work carries on from where it stopped, background tasks (`claude --bg`) included. The switch happens before paid extra usage: `ccm` never relies on it.
 
-## Установка
+## Install
 
-Что понадобится:
+You will need:
 
-- Mac или Linux.
-- Claude Code установлен, и вы в нём вошли в свой основной аккаунт.
-- Остальные ваши аккаунты Claude: вы будете входить в них в браузере.
-- Пара минут на каждый аккаунт.
+- macOS or Linux.
+- Claude Code installed and signed in to your main account.
+- Your other Claude accounts: you will sign in to each of them in the browser.
+- A couple of minutes per account.
 
-Вставьте в терминал одну команду:
+Paste one command into a terminal:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Jekins/claude-code-accounts/main/install.sh | sh
 ```
 
-Дальше мастер ведёт по шагам:
+A setup wizard then walks you through three steps:
 
-1. Проверяет, что вы вошли в основной аккаунт.
-2. Ставит `ccm` и спрашивает, сколько у вас аккаунтов.
-3. По очереди подключает остальные аккаунты. Для каждого браузер откроется два раза: вход и токен для фоновых задач. Оба раза входите в **этот** аккаунт. Если браузер сам заходит под основным, откройте ссылку из терминала в приватном окне.
+1. Checks that you are signed in to your main account.
+2. Installs `ccm` and asks how many accounts you have.
+3. Connects your other accounts one by one. For each, the browser opens twice: to sign in, and to create a token for background tasks. Both times sign in to **that** account. If the browser signs you in to your main account on its own, open the link from the terminal in a private window.
 
-В конце мастер покажет, какие аккаунты подключены, и коротко расскажет, как пользоваться.
+At the end the wizard shows which accounts are connected and briefly explains how to use them.
 
-## Как пользоваться
+## Use
 
 ```sh
-ccm              # запускайте вместо claude, с любыми его флагами
-claude --bg "…"  # фоновые задачи запускайте как обычно, они переключатся сами
-ccm status       # какие аккаунты подключены и у каких кончился лимит
+ccm              # run instead of claude, with any of its flags
+claude --bg "…"  # start background tasks as usual; they switch accounts on their own
+ccm status       # which accounts are connected and which have run out
 ```
 
-После установки откройте новое окно терминала и перезапустите уже открытые окна Claude Code.
+After installing, open a new terminal window and restart any Claude Code windows that are already open.
 
-Обновить `ccm` или подключить ещё аккаунты: запустите ту же команду установки снова. Готовые аккаунты мастер пропустит.
+To update `ccm` or connect more accounts, run the install command again. The wizard skips accounts that are already set up.
 
-Удалить: `ccm uninstall` (аккаунты остаются; удалить аккаунт — `ccm remove ИМЯ`).
+To remove: `ccm uninstall` (accounts stay; to remove an account, `ccm remove NAME`).
 
 ---
 
-Ниже подробности для тех, кому интересно, как это устроено.
+The rest is detail for those curious how it works.
 
-## Как это устроено
+## How it works
 
-- У каждого аккаунта своя папка Claude Code (`CLAUDE_CONFIG_DIR`) и свой вход. Настройки, плагины, `CLAUDE.md`, память и история сессий у всех аккаунтов общие: это ссылки на `~/.claude`.
-- В `~/.claude/settings.json` добавляются два хука, оба вызывают `ccm hook`:
-  - `PostToolUse` срабатывает после каждого вызова инструмента. Раз в 2 минуты он в фоне спрашивает у аккаунта остаток (крошечный запрос к Haiku). Если окно 5h или 7d занято на 97% или аккаунт уже тратит доплату, `ccm` помечает аккаунт исчерпанным. Следующий вызов инструмента на этом аккаунте останавливает ход, и сессия переезжает.
-  - `StopFailure` с фильтром `rate_limit` — запасной путь: ответ всё-таки оборвался на лимите.
-- Сессия, запущенная через `ccm`: `ccm` закрывает Claude Code и запускает `claude --resume <сессия> "Continue…"` под следующим аккаунтом.
-- Фоновая задача: `ccm` перезапускает демон фоновых задач на следующем аккаунте (`claude daemon stop --keep-workers`, остальные задачи не прерываются). Затем делает `claude stop <id>` и `claude --bg --resume <сессия> "Continue…"`. Задача сохраняет свой id, историю и параметры запуска.
-- Аккаунт с исчерпанным лимитом пропускается до сброса окна.
-- Если лимит кончился у всех, `ccm` ждёт ближайшего сброса и продолжает сам. В терминале ожидание прерывает Ctrl+C.
+- Each account has its own Claude Code folder (`CLAUDE_CONFIG_DIR`) and its own sign-in. Settings, plugins, `CLAUDE.md`, memory and session history are shared by all accounts: they are links to `~/.claude`.
+- Two hooks are added to `~/.claude/settings.json`, both running `ccm hook`:
+  - `PostToolUse` fires after every tool call. Every 2 minutes it asks the account in the background how much usage is left (a tiny request to Haiku). If the 5h or 7d window is 97% used, or the account is already on extra usage, `ccm` marks the account as used up. The next tool call on that account stops the turn, and the session moves.
+  - `StopFailure` with the `rate_limit` matcher is the fallback: a reply was cut off at the limit after all.
+- A session started with `ccm`: `ccm` closes Claude Code and runs `claude --resume <session> "Continue…"` under the next account.
+- A background task: `ccm` restarts the background-task daemon on the next account (`claude daemon stop --keep-workers`, so other tasks are not interrupted). Then it runs `claude stop <id>` and `claude --bg --resume <session> "Continue…"`. The task keeps its id, history and launch options.
+- An account that has run out is skipped until its window resets.
+- If every account has run out, `ccm` waits for the earliest reset and carries on by itself. In a terminal, Ctrl+C stops the wait.
 
-### Почему для фоновых задач нужен токен
+### Why background tasks need a token
 
-Фоновые задачи работают на входе демона, а у демона один вход: основной аккаунт. Чтобы запустить демон под другим аккаунтом, `ccm` передаёт ему долгоживущий токен этого аккаунта (`claude setup-token`, срок год) через `CLAUDE_CODE_OAUTH_TOKEN`. В окружение хуков сессии Claude Code эту переменную не передаёт (проверено). Основному аккаунту токен не нужен: на нём демон работает на обычном входе.
+Background tasks run on the daemon's sign-in, and the daemon has one sign-in: the main account. To start the daemon under another account, `ccm` gives it that account's long-lived token (`claude setup-token`, valid for a year) through `CLAUDE_CODE_OAUTH_TOKEN`. Claude Code does not pass this variable on to session hooks (verified). The main account needs no token: the daemon runs on its regular sign-in.
 
-## Команды
+## Commands
 
-| Команда | Что делает |
+| Command | What it does |
 |---|---|
-| `ccm [аргументы claude]` | запускает Claude Code с автопереключением |
-| `ccm setup [N]` | установка по шагам; то же делает команда установки. N — сколько всего аккаунтов |
-| `ccm login [ИМЯ]` | входит в аккаунты без входа и делает недостающие токены; с ИМЕНЕМ — заново в этот аккаунт |
-| `ccm token ИМЯ [--remove]` | заново делает токен аккаунта для фоновых задач или удаляет его |
-| `ccm status [--quota]` | аккаунты, вход, токены, у кого кончился лимит, где идут фоновые задачи; `--quota` — сколько осталось в окнах 5h/7d |
-| `ccm use ИМЯ` | следующий запуск начнётся с этого аккаунта |
-| `ccm as ИМЯ [аргументы]` | `claude` только под этим аккаунтом, без переключения |
-| `ccm add ИМЯ` / `ccm remove ИМЯ` | добавить аккаунт со своим именем / выйти из него, удалить его папку и токен |
-| `ccm sync` | скопировать MCP-серверы и настройки проектов из основного аккаунта в остальные |
-| `ccm uninstall` | убрать хуки и `ccm`; аккаунты и токены остаются |
+| `ccm [claude arguments]` | runs Claude Code with automatic switching |
+| `ccm setup [N]` | step-by-step setup; the install command runs it too. N is the total number of accounts |
+| `ccm login [NAME]` | signs in to accounts that are not signed in and creates missing tokens; with NAME, signs in to that account again |
+| `ccm token NAME [--remove]` | creates the account's background-task token again, or deletes it |
+| `ccm status [--quota]` | accounts, sign-ins, tokens, which have run out, where background tasks run; `--quota` shows what is left in the 5h/7d windows |
+| `ccm use NAME` | the next run starts on this account |
+| `ccm as NAME [arguments]` | `claude` under this account only, without switching |
+| `ccm add NAME` / `ccm remove NAME` | add an account with a name of your choice / sign out of it and delete its folder and token |
+| `ccm sync` | copy MCP servers and project settings from the main account to the others |
+| `ccm uninstall` | remove the hooks and `ccm`; accounts and tokens stay |
 
-Установка без вопросов (например, из скрипта): `python3 ccm setup 4`, затем `ccm login`.
+Setup without questions (from a script, for example): `python3 ccm setup 4`, then `ccm login`.
 
-`setup` копирует `ccm` в `~/.local/bin` и добавляет эту папку в `PATH`, ставит хуки и выключает «Continue automatically at usage limit»: иначе Claude Code ждёт сброса лимита вместо переключения. Перед изменением `settings.json` рядом сохраняется копия `settings.json.bak-ccm-<время>`.
+`setup` copies `ccm` to `~/.local/bin` and adds that folder to `PATH`, installs the hooks and turns off "Continue automatically at usage limit": otherwise Claude Code waits for the limit to reset instead of switching. Before `settings.json` is changed, a copy is saved next to it as `settings.json.bak-ccm-<time>`.
 
-Токен для фоновых задач `ccm` забирает с экрана `claude setup-token` сам и проверяет его. Если не получилось, попросит вставить токен вручную (ввод скрыт).
+`ccm` reads the background-task token from the `claude setup-token` screen by itself and checks it. If that fails, it asks you to paste the token (input is hidden).
 
-## Настройки
+## Settings
 
-| Переменная | Что задаёт |
+| Variable | What it sets |
 |---|---|
-| `CCM_SWITCH_AT` | при каком проценте окна 5h или 7d переключаться (по умолчанию 97) |
-| `CCM_CHECK_SEC` | как часто проверять остаток аккаунта, в секундах (по умолчанию 120) |
-| `CCM_RESUME_PROMPT` | текст, с которым сессия продолжается на новом аккаунте |
-| `CCM_NO_WAIT=1` | не ждать сброса, когда лимит кончился у всех аккаунтов |
-| `CCM_COOLDOWN_MIN` | сколько минут пропускать аккаунт, если время сброса узнать не удалось (по умолчанию 30) |
-| `CCM_SHARE_EXTRA` | какие ещё файлы и папки из `~/.claude` сделать общими |
-| `CCM_HOME` | где хранить аккаунты, токены и состояние (по умолчанию `~/.claude-accounts`) |
-| `CCM_BIN_DIR` | куда ставить `ccm` (по умолчанию `~/.local/bin`) |
+| `CCM_SWITCH_AT` | at what percentage of the 5h or 7d window to switch (default 97) |
+| `CCM_CHECK_SEC` | how often to check what an account has left, in seconds (default 120) |
+| `CCM_RESUME_PROMPT` | the text a session continues with on the new account |
+| `CCM_NO_WAIT=1` | don't wait for a reset when every account has run out |
+| `CCM_COOLDOWN_MIN` | how many minutes to skip an account when its reset time is unknown (default 30) |
+| `CCM_SHARE_EXTRA` | more files and folders from `~/.claude` to share |
+| `CCM_HOME` | where accounts, tokens and state are kept (default `~/.claude-accounts`) |
+| `CCM_BIN_DIR` | where `ccm` is installed (default `~/.local/bin`) |
 
-Хуки читают `CCM_SWITCH_AT` и `CCM_CHECK_SEC` из окружения сессии. Для фоновых задач задайте их в `env` файла `~/.claude/settings.json`.
+The hooks read `CCM_SWITCH_AT` and `CCM_CHECK_SEC` from the session's environment. For background tasks, set them in the `env` section of `~/.claude/settings.json`.
 
-## Что общее, а что у каждого аккаунта своё
+## What is shared and what each account has of its own
 
-Общее (ссылки на `~/.claude`):
+Shared (links to `~/.claude`):
 - `settings.json`, `CLAUDE.md`, `keybindings.json`;
 - `commands`, `agents`, `skills`, `hooks`, `plugins`, `output-styles`;
-- `projects` (история сессий и память), `file-history`, `todos`, `plans`, `tasks`, `history.jsonl`.
+- `projects` (session history and memory), `file-history`, `todos`, `plans`, `tasks`, `history.jsonl`.
 
-У каждого аккаунта своё:
-- вход (запись в Связке ключей macOS или `.credentials.json`);
-- токен для фоновых задач: файл `~/.claude-accounts/tokens/<имя>`, права 600, папка 700;
+Each account's own:
+- sign-in (a macOS Keychain entry or `.credentials.json`);
+- background-task token: the file `~/.claude-accounts/tokens/<name>`, mode 600, folder 700;
 - `.claude.json`;
-- кеши.
+- caches.
 
-Фоновые задачи у всех аккаунтов общие: один демон основного аккаунта, `claude agents` показывает их как обычно.
+Background tasks are shared by all accounts: one daemon of the main account, and `claude agents` lists them as usual.
 
-Личные MCP-серверы копируются в новый аккаунт при создании. Если потом добавили новый, выполните `ccm sync`. MCP-серверы со своим OAuth-входом нужно авторизовать в каждом аккаунте отдельно.
+Personal MCP servers are copied to a new account when it is created. If you add one later, run `ccm sync`. MCP servers with their own OAuth sign-in must be authorized in each account separately.
 
-## Оговорки
+## Caveats
 
-- **Как проверено.** Настоящий Claude Code 2.1.335 работал с локальной заглушкой API. Проверены три случая:
-  - сессия через `ccm` получила 429 и продолжилась на втором аккаунте со всей историей;
-  - фоновая задача получила 429; демон перезапустился на втором аккаунте, задача продолжилась под тем же id;
-  - аккаунт помечен исчерпанным; фоновая задача остановилась сразу после вызова инструмента, без следующего запроса, и продолжилась на третьем аккаунте.
+- **How it was tested.** Real Claude Code 2.1.335 ran against a local API stub. Three cases were tested:
+  - a session started with `ccm` got a 429 and continued on the second account with its full history;
+  - a background task got a 429; the daemon restarted on the second account, and the task continued under the same id;
+  - an account was marked as used up; a background task stopped right after a tool call, without sending another request, and continued on the third account.
 
-  **Не проверено** на настоящем исчерпании лимита тарифа и на настоящих токенах `setup-token`: живьём это видно только когда лимит реально кончится.
-- **Между проверками.** Остаток проверяется раз в `CCM_CHECK_SEC` секунд, поэтому порог 97% оставлен с запасом. При очень быстрой трате окно может дойти до 100% раньше следующей проверки. Тогда, если доплата включена, несколько запросов уйдут в неё. Если выключена — сработает запасной хук `StopFailure`.
-- **Ход без инструментов.** Сессия останавливается только на границе вызова инструмента. Длинная команда (сборка, тесты) сначала доработает до конца.
-- **Задачи на старом аккаунте.** Фоновые задачи, которые шли во время перезапуска демона, остаются на прежнем аккаунте. Они переезжают на следующем вызове инструмента.
-- **Демон перезапустился сам.** Демон выключается, когда фоновых задач нет. Следующий `claude --bg` запускает его на основном аккаунте. Если основной исчерпан, задача переедет на первом же вызове инструмента. До этого успеет уйти один запрос.
-- **Обычный `claude` в терминале** (не через `ccm`, не `--bg`) не переключается.
-- **Пустая сессия.** Если лимит кончился на самом первом сообщении сессии, запущенной через `ccm`, Claude Code её не сохраняет. `ccm` откроет новую сессию на следующем аккаунте, а запрос нужно отправить заново. Фоновые задачи сохраняют первое сообщение и продолжаются.
-- **Первый ответ на новом аккаунте медленнее и дороже обычного.** Кеш промпта не переносится между аккаунтами, и Claude читает весь контекст заново.
-- **Ctrl+Z работает, но с нюансом.** `ccm` останавливается вместе с Claude Code, а `fg` возвращает обоих.
-- **Журнал.** Проверки и переезды фоновых задач пишутся в `~/.claude-accounts/state/ccm.log`.
-- **Правила.** Используйте только места, выданные вам. Передавать вход или токен другим людям запрещают условия Anthropic. Перед использованием нескольких мест согласуйте это с админом вашей команды в Claude.
+  **Not tested** on a real plan limit or with real `setup-token` tokens: that only shows when a limit actually runs out.
+- **Between checks.** What is left is checked every `CCM_CHECK_SEC` seconds, so the 97% threshold leaves a margin. With very fast use, a window can reach 100% before the next check. Then, if extra usage is on, a few requests go to it. If it is off, the `StopFailure` fallback hook fires.
+- **A turn without tools.** A session stops only at a tool-call boundary. A long command (a build, tests) finishes first.
+- **Tasks on the old account.** Background tasks that were running while the daemon restarted stay on the previous account. They move at their next tool call.
+- **The daemon restarted by itself.** The daemon shuts down when there are no background tasks. The next `claude --bg` starts it on the main account. If the main account has run out, the task moves at its first tool call. One request goes out before that.
+- **Plain `claude` in a terminal** (not through `ccm`, not `--bg`) does not switch.
+- **An empty session.** If the limit runs out on the very first message of a session started with `ccm`, Claude Code does not save it. `ccm` opens a new session on the next account, and the request has to be sent again. Background tasks save their first message and continue.
+- **The first reply on a new account is slower and costlier than usual.** The prompt cache does not carry over between accounts, so Claude reads the whole context again.
+- **Ctrl+Z works, with a catch.** `ccm` stops together with Claude Code, and `fg` brings both back.
+- **Log.** Checks and background-task moves are written to `~/.claude-accounts/state/ccm.log`.
+- **Rules.** Use only seats issued to you. Anthropic's terms forbid sharing a sign-in or token with other people. Before using several seats, agree on it with your team's Claude admin.
 
-## Удаление
+## Uninstall
 
 ```sh
-ccm remove 2          # выйти из аккаунта, удалить его папку и токен (для каждого)
-ccm uninstall         # убрать хуки, сам ccm и строку PATH, которую он добавил
+ccm remove 2          # sign out of the account, delete its folder and token (for each account)
+ccm uninstall         # remove the hooks, ccm itself and the PATH line it added
 ```
 
-Автоожидание на лимите включается обратно в `/config` → «Continue automatically at usage limit».
+Waiting at the usage limit is turned back on in `/config` → "Continue automatically at usage limit".
 
-## Тесты
+## Tests
 
 ```sh
 python3 -m unittest discover -s tests
 ```
 
-Тесты запускают `ccm` в отдельном `HOME` с поддельным `claude` (`tests/fake_claude.py`) и не трогают ваши настройки.
+The tests run `ccm` in a separate `HOME` with a fake `claude` (`tests/fake_claude.py`) and do not touch your settings.
