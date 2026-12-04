@@ -14,8 +14,10 @@ FAKE_SWITCH       account=target pairs: the session runs `ccm switch target`, as
 
 `auth login` / `auth logout` keep their result in <FAKE_LOG>.auth.
 
-Background-session commands (stop, --bg) append to <FAKE_LOG>.bg; --bg logs the env of the
---settings file it got, read at dispatch as Claude Code reads it.
+Background-session commands (agents --json, stop, --bg) append to <FAKE_LOG>.bg; --bg logs the env
+of the --settings file it got, read at dispatch as Claude Code reads it, or without one the env of
+ccm's background settings file, which a session started with it reads again when it wakes.
+FAKE_AGENTS        what `agents --json` prints: the running background sessions
 """
 import json
 import os
@@ -72,15 +74,25 @@ if args[:1] == ["--version"]:
     print("2.1.335 (Claude Code)")
     sys.exit(0)
 
+if args[:1] == ["agents"] and "--json" in args:
+    bg_log(cmd="agents", t=time.time())
+    print(os.environ.get("FAKE_AGENTS", "[]"))
+    sys.exit(0)
+
 if args[:1] == ["stop"]:
-    bg_log(cmd="stop", job=args[1])
+    bg_log(cmd="stop", job=args[1], t=time.time())
+    print(f"stopped {args[1]}")
     sys.exit(0)
 
 if args[:1] == ["--bg"]:
-    settings = args[args.index("--settings") + 1] if "--settings" in args else None
-    bg_log(cmd="bg", args=args[1:], cwd=os.getcwd(),
-           settings_env=json.loads(Path(settings).read_text()).get("env") if settings else None,
-           settings_mode=Path(settings).stat().st_mode & 0o777 if settings else None)
+    flag = args[args.index("--settings") + 1] if "--settings" in args else None
+    settings = Path(flag) if flag else Path(os.path.expanduser("~/.claude/ccm-background.json"))
+    bg_log(cmd="bg", args=args[1:], cwd=os.getcwd(), t=time.time(),
+           settings_env=json.loads(settings.read_text()).get("env") if settings.exists() else None,
+           settings_mode=settings.stat().st_mode & 0o777 if settings.exists() else None)
+    session = args[args.index("--resume") + 1] if "--resume" in args else "new00000"
+    # Settings passed on the command line start a copy under a new id; without, the session wakes.
+    print(f"backgrounded · {'c0py' + session[:4] if flag else session[:8]} · task")
     sys.exit(0)
 
 if args[:1] == ["setup-token"]:

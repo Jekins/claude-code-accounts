@@ -22,6 +22,7 @@ ccm update
 
 ```sh
 ccm              # instead of claude, with any of its flags: only these sessions switch
+ccm agents       # the agents view: a task that switches keeps its place, Enter opens it again
 claude --bg "…"  # background tasks as usual: they switch on their own
 ccm status       # your accounts and their 5h/7d usage
 ```

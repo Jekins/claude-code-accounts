@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -471,29 +472,63 @@ class BackgroundTest(SandboxTest):
         self.setup_accounts(3)
         self.save_token("2")
         self.save_token("3")
+        self.settings_file = self.box.home / ".claude" / "ccm-background.json"
+
+    def log_text(self):
+        path = self.box.state() / "ccm.log"
+        return path.read_text() if path.exists() else ""
 
     def moved_to(self, entry):
-        """The account a resumed session runs on: its --settings token's, or main's login without one."""
+        """The account a resumed session runs on: its settings file's token's, or main's login without one."""
         env = entry["settings_env"]
-        if env is None:
-            return "main"
-        self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], fake_token(env["CCM_BG_ACCOUNT"]))
         self.assertEqual(entry["settings_mode"], 0o600)
+        self.assertEqual(env["CCM_BG_SETTINGS"], str(self.settings_file))
+        if env["CCM_BG_ACCOUNT"] == "main":
+            self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+        else:
+            self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], fake_token(env["CCM_BG_ACCOUNT"]))
         return env["CCM_BG_ACCOUNT"]
+
+    def view_on(self):
+        cfg = json.loads((self.box.home / ".claude.json").read_text())
+        cfg["defaultToAgentsView"] = True
+        (self.box.home / ".claude.json").write_text(json.dumps(cfg))
 
     def test_limit_resumes_session_with_next_accounts_token(self):
         result = self.bg_hook("StopFailure", FAKE_REJECT="main")
         self.assertEqual(result.stdout, "")
-        self.assertTrue(wait_for(lambda: self.resumed()), self.box.state().joinpath("ccm.log").read_text())
+        self.assertTrue(wait_for(lambda: self.resumed()), self.log_text())
         log = self.box.bg_log()
-        self.assertEqual([e["cmd"] for e in log], ["stop", "bg"])
-        self.assertEqual(log[0]["job"], "abcd1234")
-        self.assertEqual(log[1]["args"][:4], ["--resume", self.SESSION, "--settings", log[1]["args"][3]])
-        self.assertIn("usage limit", log[1]["args"][4])
-        self.assertEqual(log[1]["cwd"], str(self.box.work))
-        self.assertEqual(self.moved_to(log[1]), "2")
+        self.assertEqual([e["cmd"] for e in log], ["agents", "stop", "bg"])
+        self.assertEqual(log[1]["job"], "abcd1234")
+        # A session started without the settings file gets it now, as a copy under a new id.
+        self.assertEqual(log[2]["args"][:4], ["--resume", self.SESSION, "--settings", str(self.settings_file)])
+        self.assertIn("usage limit", log[2]["args"][4])
+        self.assertEqual(log[2]["cwd"], str(self.box.work))
+        self.assertEqual(self.moved_to(log[2]), "2")
         self.assertTrue(wait_for(lambda: not self.queue()))
         self.assertIsNotNone(self.box.mark("main"))
+        self.assertIn("task abcd1234 (main) continued on 2 as c0pyabcd", self.log_text())
+
+    def test_session_from_the_agents_view_moves_under_its_own_id(self):
+        self.bg_hook("StopFailure", CCM_BG_SETTINGS=str(self.settings_file), FAKE_REJECT="main")
+        self.assertTrue(wait_for(lambda: self.resumed()), self.log_text())
+        entry = self.resumed()[0]
+        self.assertEqual(entry["args"][:2], ["--resume", self.SESSION])
+        self.assertNotIn("--settings", entry["args"])
+        self.assertEqual(self.moved_to(entry), "2")
+        self.assertTrue(wait_for(lambda: "continued on 2" in self.log_text()))
+        self.assertIn("task abcd1234 (main) continued on 2\n", self.log_text())
+
+    def test_resume_waits_for_the_stopped_session_to_exit(self):
+        # Resumed before its process is gone, a session starts as a copy and leaves its place in the agents view.
+        worker = subprocess.Popen(["sleep", "1.5"])
+        threading.Thread(target=worker.wait, daemon=True).start()
+        started = time.time()
+        agents = json.dumps([{"id": "abcd1234", "pid": worker.pid, "sessionId": self.SESSION, "state": "done"}])
+        self.bg_hook("StopFailure", CCM_BG_SETTINGS=str(self.settings_file), FAKE_REJECT="main", FAKE_AGENTS=agents)
+        self.assertTrue(wait_for(lambda: self.resumed()), self.log_text())
+        self.assertGreaterEqual(self.resumed()[0]["t"], started + 1.4)
 
     def test_tool_call_on_used_up_account_stops_turn_and_moves_session(self):
         self.box.ccm("check", "main", FAKE_UTIL="main=0.99")
@@ -527,18 +562,52 @@ class BackgroundTest(SandboxTest):
         self.assertEqual(self.moved_to(self.resumed()[0]), "2")
 
     def test_session_moving_to_main_runs_on_its_login(self):
+        # A session an older ccm moved to 3 names its own settings file; it gets the shared one without a token.
         self.bg_hook("StopFailure", CCM_BG_ACCOUNT="3", FAKE_REJECT="3")
         self.assertTrue(wait_for(lambda: self.resumed()))
-        self.assertNotIn("--settings", self.resumed()[0]["args"])
+        self.assertIn("--settings", self.resumed()[0]["args"])
         self.assertEqual(self.moved_to(self.resumed()[0]), "main")
 
-    def test_removing_an_account_deletes_its_session_token(self):
-        self.bg_hook("StopFailure", FAKE_REJECT="main")
+    def test_removing_an_account_takes_its_token_out_of_session_settings(self):
+        self.bg_hook("StopFailure", CCM_BG_SETTINGS=str(self.settings_file), FAKE_REJECT="main")
         self.assertTrue(wait_for(lambda: self.resumed()))
-        settings = Path(self.resumed()[0]["args"][3])
-        self.assertTrue(settings.exists())
+        self.assertEqual(self.moved_to(self.resumed()[0]), "2")
+        older = self.box.home / ".claude-accounts" / "tokens" / "2.settings.json"
+        older.write_text(json.dumps({"env": {"CLAUDE_CODE_OAUTH_TOKEN": TOKEN2, "CCM_BG_ACCOUNT": "2"}}))
         self.assertEqual(self.box.ccm("remove", "2", "--yes").returncode, 0)
-        self.assertFalse(settings.exists())
+        # Sessions still name both files and cannot restart without them.
+        self.assertEqual(json.loads(older.read_text()), {})
+        env = json.loads(self.settings_file.read_text())["env"]
+        self.assertEqual(env["CCM_BG_ACCOUNT"], "3")
+        self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], TOKEN3)
+
+    def test_agents_view_hands_its_sessions_the_settings_file(self):
+        self.view_on()
+        self.assertEqual(self.box.ccm().returncode, 0)
+        self.assertEqual(self.box.ccm("agents", "--cwd", "x").returncode, 0)
+        launches = self.box.launches()
+        self.assertEqual([x["args"] for x in launches],
+                         [["agents", "--settings", str(self.settings_file)],
+                          ["agents", "--cwd", "x", "--settings", str(self.settings_file)]])
+        self.assertEqual([x["config_dir"] for x in launches], [None, None])
+        self.assertEqual(json.loads(self.settings_file.read_text()),
+                         {"env": {"CCM_BG_ACCOUNT": "main", "CCM_BG_SETTINGS": str(self.settings_file)}})
+        self.assertEqual(self.settings_file.stat().st_mode & 0o777, 0o600)
+
+    def test_agents_view_starts_sessions_on_the_next_account_when_main_is_used_up(self):
+        self.box.ccm("check", "main", FAKE_UTIL="main=0.99")
+        self.assertEqual(self.box.ccm("agents").returncode, 0)
+        self.assertEqual(self.box.launches()[0]["config_dir"], None)
+        env = json.loads(self.settings_file.read_text())["env"]
+        self.assertEqual(env["CCM_BG_ACCOUNT"], "2")
+        self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], TOKEN2)
+
+    def test_uninstall_leaves_session_settings_without_a_token(self):
+        self.box.ccm("check", "main", FAKE_UTIL="main=0.99")
+        self.box.ccm("agents")
+        self.assertIn(TOKEN2, self.settings_file.read_text())
+        self.assertEqual(self.box.ccm("uninstall").returncode, 0)
+        self.assertEqual(json.loads(self.settings_file.read_text()), {})
 
     def test_every_account_used_up_keeps_session_queued(self):
         self.bg_hook("StopFailure", FAKE_REJECT="main,2,3", CCM_NO_WAIT="1")

@@ -26,7 +26,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "1.7.1"
+VERSION = "1.8.0"
 MAIN = "main"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 TOKEN_RE = re.compile(r"^sk-ant-oat01-[A-Za-z0-9_-]{20,}$")
@@ -409,24 +409,54 @@ def save_token(name, value):
     write_text_atomic(token_path(name), value + "\n", 0o600)
 
 
-def bg_settings_path(name):
+def old_bg_settings_path(name):
+    # ccm 1.7.1 started each moved session with one of these, and the session reads it at every restart.
     return tokens_dir() / f"{name}.settings.json"
 
 
+def bg_settings_path():
+    """The --settings file of the background sessions ccm starts. It sits beside the main config, whose
+    daemon runs them, and is never deleted: a session whose settings file is gone cannot restart."""
+    return main_dir() / "ccm-background.json"
+
+
+def bg_account():
+    """The account the settings file starts background sessions on, None without one."""
+    data = read_json(bg_settings_path(), {})
+    env = data.get("env") if isinstance(data, dict) else None
+    return env.get("CCM_BG_ACCOUNT") if isinstance(env, dict) else None
+
+
 def write_bg_settings(name):
-    """The --settings file a background session moved to `name` starts with, None without a token.
-    Background workers prefer the main config's login to a daemon's token, but not to their own settings."""
-    token = read_token(name)
-    if not token:
-        return None
-    path = bg_settings_path(name)
-    write_text_atomic(path, json.dumps({"env": {"CLAUDE_CODE_OAUTH_TOKEN": token, "CCM_BG_ACCOUNT": name}}) + "\n", 0o600)
-    return path
+    """Points the settings file at `name`: sessions that start or wake with it run on its token, or on
+    main's own login. False when `name` has no token. Background workers prefer the main config's login
+    to a daemon's token, but not to their own settings."""
+    path = bg_settings_path()
+    env = {"CCM_BG_ACCOUNT": name, "CCM_BG_SETTINGS": str(path)}
+    if name != MAIN:
+        token = read_token(name)
+        if not token:
+            return False
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    write_text_atomic(path, json.dumps({"env": env}) + "\n", 0o600)
+    return True
 
 
 def bg_pool():
     """Accounts a background session can move to: main with its usual login, others with a token."""
     return [MAIN] + [n for n in list_accounts()[1:] if read_token(n)]
+
+
+def start_bg_account():
+    """The account new background sessions start on: the next ccm's account if it has a token and quota,
+    else the first such account after it, else the one that resets first."""
+    pool = bg_pool()
+    first = read_current(list_accounts())
+    order = ([first] if first in pool else []) + [n for n in rotation(pool, first) if n != first]
+    for name in order:
+        if limited_until(name) is None:
+            return name
+    return min(order, key=lambda n: limited_until(n) or 0)
 
 
 # ---------------------------------------------------------------- account dirs
@@ -1000,12 +1030,39 @@ def cmd_run(args):
             say(f"ccm {latest} is available (you have {VERSION}). Update: ccm update")
 
 
+def agents_view_args(args):
+    """claude's arguments when ccm opens the agents view, None for any other session."""
+    if not args:
+        cfg = read_json(global_config_path(MAIN), {})
+        if not (isinstance(cfg, dict) and cfg.get("defaultToAgentsView") is True):
+            return None
+        args = ["agents"]
+    if args[0] != "agents":
+        return None
+    if "--json" in args or any(a == "--settings" or a.startswith("--settings=") for a in args):
+        return list(args)
+    return list(args) + ["--settings", str(bg_settings_path())]
+
+
+def run_agents_view(claude, args):
+    """The agents view runs on the main config, whose daemon hosts every background session. The settings
+    file it hands its sessions picks their account, and a session that has it wakes under its own id when
+    ccm moves it, so the view keeps it in place."""
+    write_bg_settings(start_bg_account())
+    run_dir().mkdir(parents=True, exist_ok=True)
+    code, _ = run_session([claude] + args, account_env(MAIN), run_file(os.getpid()))
+    return code
+
+
 def run_sessions(args):
     claude = claude_bin()
     accounts = list_accounts()
     if len(accounts) < 2:
         say("only one account is set up, so there is nothing to switch to. Add accounts: ccm setup")
     warn_if_not_set_up()
+    view = agents_view_args(args)
+    if view is not None:
+        return run_agents_view(claude, view)
     run_dir().mkdir(parents=True, exist_ok=True)
     wrapper_pid = os.getpid()
     run_path = run_file(wrapper_pid)
@@ -1084,8 +1141,8 @@ def hook_session(payload):
         config = os.environ.get("CLAUDE_CONFIG_DIR")
         if config and _inside(config, accounts_dir()):
             return None
-        # A session ccm moved gets CCM_BG_ACCOUNT from its --settings file; any other runs on
-        # the main login, whatever account its daemon was started on.
+        # A session ccm started or moved gets CCM_BG_ACCOUNT from its settings file; any other runs
+        # on the main login, whatever account its daemon was started on.
         account = os.environ.get("CCM_BG_ACCOUNT") or MAIN
         return ("bg", account) if NAME_RE.match(account) else None
     wrapper = os.environ.get("CCM_WRAPPER_PID", "")
@@ -1159,6 +1216,7 @@ def queue_bg_session(account, payload):
         "account": account,
         "session_id": session_id,
         "job": Path(os.environ["CLAUDE_JOB_DIR"]).name,
+        "settings": os.environ.get("CCM_BG_SETTINGS"),
         "cwd": payload.get("cwd") or os.getcwd(),
         "time": time.time(),
     })
@@ -1259,17 +1317,47 @@ def free_account_or_wait(claude, current):
             time.sleep(min(until - time.time(), 60))
 
 
-def move_bg_session(claude, record, account):
-    flags = []
-    if account != MAIN:
-        settings = write_bg_settings(account)
-        if settings is None:
-            log(f"task {record['job']}: could not continue on {account}: it has no token (ccm token {account})")
+def bg_job_pid(claude, job, env):
+    """The process of a running background session, from `claude agents --json`; None when it is not running."""
+    try:
+        out = subprocess.run([claude, "agents", "--json"], env=env, capture_output=True, text=True,
+                             timeout=60, stdin=subprocess.DEVNULL).stdout
+        rows = json.loads(out)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict) and row.get("id") == job and isinstance(row.get("pid"), int):
+            return row["pid"]
+    return None
+
+
+def wait_for_exit(pid, timeout=30):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
             return
-        flags = ["--settings", str(settings)]
+        except PermissionError:
+            pass
+        time.sleep(0.05)
+
+
+def move_bg_session(claude, record, account):
+    job = record["job"]
+    if not write_bg_settings(account):
+        log(f"task {job}: could not continue on {account}: it has no token (ccm token {account})")
+        return
     env = account_env(MAIN)
-    subprocess.run([claude, "stop", record["job"]], env=env, capture_output=True, timeout=60,
-                   stdin=subprocess.DEVNULL)
+    pid = bg_job_pid(claude, job, env)
+    subprocess.run([claude, "stop", job], env=env, capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+    # `claude stop` returns before the session's process exits, and a resume in that window starts a copy.
+    if pid:
+        wait_for_exit(pid)
+    # A session that has the settings file wakes under its own id and reads it again, so the agents view
+    # keeps it in place; any other session gets the file now, as a copy under a new id.
+    settings = str(bg_settings_path())
+    flags = [] if record.get("settings") == settings else ["--settings", settings]
     cwd = record.get("cwd")
     result = subprocess.run(
         [claude, "--bg", "--resume", record["session_id"], *flags, resume_prompt()], env=env,
@@ -1277,7 +1365,9 @@ def move_bg_session(claude, record, account):
         capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
     )
     if result.returncode == 0:
-        log(f"task {record['job']} ({record['account']}) continued on {account}")
+        found = re.search(r"·\s*(\S+)\s*·", result.stdout)
+        copy = f" as {found.group(1)}" if found and found.group(1) != job else ""
+        log(f"task {job} ({record['account']}) continued on {account}{copy}")
     else:
         detail = (result.stderr or result.stdout).strip().splitlines()[-1:] or ["no output"]
         log(f"task {record['job']}: could not continue (exit {result.returncode}): {detail[0]}")
@@ -1839,6 +1929,7 @@ def wizard(claude, total):
     print()
     line(paint("How to use", "bold"))
     for command, meaning in (("ccm", "run it instead of claude: when an account runs out, work carries on with another"),
+                             ("ccm agents", "the agents view: a task that moves keeps its place in the list"),
                              ("claude --bg …", "background tasks as usual: they move by themselves"),
                              ("ccm status", "your accounts, their usage and which have run out"),
                              ("/ccm", "the same inside Claude Code, checked now"),
@@ -2167,10 +2258,15 @@ def cmd_remove(argv):
     subprocess.call([claude, "auth", "logout"], env=account_env(name),
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     remove_account_dir(account_dir(name))
-    for path in (mark_path(name), token_path(name), bg_settings_path(name)):
+    for path in (mark_path(name), token_path(name)):
         with contextlib.suppress(FileNotFoundError):
             path.unlink()
+    # Background sessions still name these files: emptied, they run on the main login.
+    if old_bg_settings_path(name).exists():
+        write_text_atomic(old_bg_settings_path(name), "{}\n", 0o600)
     write_current(read_current(list_accounts()))
+    if bg_account() == name:
+        write_bg_settings(start_bg_account())
     say(f"account {name} removed")
     return 0
 
@@ -2209,6 +2305,9 @@ def cmd_uninstall(_argv):
         installed.unlink()
         print(f"deleted {installed}")
     remove_path_lines()
+    if bg_settings_path().exists():
+        write_text_atomic(bg_settings_path(), "{}\n", 0o600)
+        print(f"emptied {bg_settings_path()}: background sessions started with ccm read it when they restart")
     print(f"kept: the accounts, their sign-ins and tokens in {ccm_home()} (to remove an account: ccm remove NAME)")
     print("Turn \"Continue automatically at usage limit\" back on in /config if you want it")
     return 0
@@ -2232,8 +2331,9 @@ HELP = f"""ccm {VERSION}: Claude Code on several accounts
 
 Inside Claude Code, /ccm shows every account and its usage, checked at that moment.
 
-Background tasks (claude --bg) start as usual, on the main account: when their account runs
-out, ccm continues them on the next account with its token.
+Background tasks move too: when their account runs out, ccm continues them on the next account
+with its token. Open the agents view with ccm (ccm agents, or ccm alone if Claude Code opens that
+view by default): a task that moves keeps its place in the list, and Enter opens it again.
 
 Variables: CCM_SWITCH_AT, CCM_CHECK_SEC, CCM_RESUME_PROMPT, CCM_NO_WAIT=1, CCM_COOLDOWN_MIN,
 CCM_SHARE_EXTRA, CCM_HOME, CCM_BIN_DIR, CCM_CLAUDE_BIN.
