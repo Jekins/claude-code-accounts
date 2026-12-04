@@ -28,4 +28,14 @@ ccm status       # your accounts and their 5h/7d usage
 
 Inside Claude Code, `/ccm` shows every account's usage, and `[ switch ]` moves the session to another account.
 
-`ccm help` lists every command, `ccm uninstall` removes `ccm`.
+`ccm help` lists every command.
+
+## Uninstall
+
+```sh
+ccm remove 2               # for each extra account (ccm status lists them): sign out, delete its folder and token
+ccm uninstall              # remove ccm, its hooks and /ccm
+rm -rf ~/.claude-accounts  # what is left: logs and state
+```
+
+Your main account stays as it was. Setup turned off "Continue automatically at usage limit": turn it back on in `/config` if you want it.
