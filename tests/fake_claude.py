@@ -14,8 +14,8 @@ FAKE_SWITCH       account=target pairs: the session runs `ccm switch target`, as
 
 `auth login` / `auth logout` keep their result in <FAKE_LOG>.auth.
 
-Background-session commands (daemon, stop, --bg) append to <FAKE_LOG>.bg; a fake daemon
-keeps its pid and account in <FAKE_LOG>.daemon.
+Background-session commands (stop, --bg) append to <FAKE_LOG>.bg; --bg logs the env of the
+--settings file it got, read at dispatch as Claude Code reads it.
 """
 import json
 import os
@@ -53,7 +53,6 @@ def listed(var):
 
 
 BG_LOG = Path(os.environ.get("FAKE_LOG", "/dev/null") + ".bg")
-DAEMON = Path(os.environ.get("FAKE_LOG", "/dev/null") + ".daemon")
 
 
 def fake_token(name):
@@ -65,15 +64,6 @@ def bg_log(**entry):
         f.write(json.dumps(entry) + "\n")
 
 
-def running_daemon():
-    try:
-        state = json.loads(DAEMON.read_text())
-        os.kill(state["pid"], 0)
-        return state
-    except (OSError, ValueError, KeyError):
-        return None
-
-
 if args[:1] == ["--help"]:
     print(HELP)
     sys.exit(0)
@@ -82,34 +72,15 @@ if args[:1] == ["--version"]:
     print("2.1.335 (Claude Code)")
     sys.exit(0)
 
-if args[:2] == ["daemon", "status"]:
-    state = running_daemon()
-    print(f"pid:     {state['pid']}" if state else "no daemon running")
-    sys.exit(0)
-
-if args[:2] == ["daemon", "stop"]:
-    bg_log(cmd="daemon stop", args=args[2:])
-    state = running_daemon()
-    if state:
-        os.kill(state["pid"], signal.SIGTERM)
-    DAEMON.unlink(missing_ok=True)
-    sys.exit(0)
-
-if args[:2] == ["daemon", "run"]:
-    token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
-    bg_log(cmd="daemon run", account=os.environ.get("CCM_DAEMON_ACCOUNT"), token=token,
-           child_session="CLAUDE_CODE_CHILD_SESSION" in os.environ)
-    DAEMON.write_text(json.dumps({"pid": os.getpid()}))
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    time.sleep(120)
-    sys.exit(0)
-
 if args[:1] == ["stop"]:
     bg_log(cmd="stop", job=args[1])
     sys.exit(0)
 
 if args[:1] == ["--bg"]:
-    bg_log(cmd="bg", args=args[1:], cwd=os.getcwd(), daemon=(running_daemon() or {}).get("pid"))
+    settings = args[args.index("--settings") + 1] if "--settings" in args else None
+    bg_log(cmd="bg", args=args[1:], cwd=os.getcwd(),
+           settings_env=json.loads(Path(settings).read_text()).get("env") if settings else None,
+           settings_mode=Path(settings).stat().st_mode & 0o777 if settings else None)
     sys.exit(0)
 
 if args[:1] == ["setup-token"]:

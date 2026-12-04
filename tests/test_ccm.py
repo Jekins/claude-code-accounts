@@ -1,4 +1,3 @@
-import contextlib
 import importlib.machinery
 import importlib.util
 import json
@@ -76,11 +75,6 @@ class Sandbox:
         path = Path(str(self.log) + ".bg")
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-    def stop_daemon(self):
-        with contextlib.suppress(OSError, ValueError, KeyError):
-            pid = json.loads(Path(str(self.log) + ".daemon").read_text())["pid"]
-            os.kill(pid, signal.SIGTERM)
-
     def launches(self):
         if not self.log.exists():
             return []
@@ -121,7 +115,6 @@ class SandboxTest(unittest.TestCase):
     def setUp(self):
         self.box = Sandbox()
         self.addCleanup(self.box.close)
-        self.addCleanup(self.box.stop_daemon)
 
     def setup_accounts(self, total=3):
         result = self.box.ccm("setup", str(total))
@@ -334,7 +327,7 @@ class SwitchTest(SandboxTest):
         self.assertIn("ran out, back at", result.stdout)
         self.assertRegex(result.stdout, r"5h [█░]{10} +25%")
         self.assertIn("! no token", result.stdout)
-        self.assertIn("no background tasks running", result.stdout)
+        self.assertIn("▸ the next ccm starts on 2", result.stdout)
         self.assertNotIn("\x1b[", result.stdout)
         # Without --quota the usage the last check left behind is shown, with its age.
         cached = self.box.ccm("status")
@@ -479,20 +472,26 @@ class BackgroundTest(SandboxTest):
         self.save_token("2")
         self.save_token("3")
 
-    def test_limit_restarts_daemon_on_next_account_and_resumes_session(self):
+    def moved_to(self, entry):
+        """The account a resumed session runs on: its --settings token's, or main's login without one."""
+        env = entry["settings_env"]
+        if env is None:
+            return "main"
+        self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], fake_token(env["CCM_BG_ACCOUNT"]))
+        self.assertEqual(entry["settings_mode"], 0o600)
+        return env["CCM_BG_ACCOUNT"]
+
+    def test_limit_resumes_session_with_next_accounts_token(self):
         result = self.bg_hook("StopFailure", FAKE_REJECT="main")
         self.assertEqual(result.stdout, "")
         self.assertTrue(wait_for(lambda: self.resumed()), self.box.state().joinpath("ccm.log").read_text())
         log = self.box.bg_log()
-        self.assertEqual([e["cmd"] for e in log], ["daemon stop", "daemon run", "stop", "bg"])
-        self.assertEqual(log[0]["args"], ["--any", "--keep-workers"])
-        self.assertEqual((log[1]["account"], log[1]["token"]), ("2", TOKEN2))
-        self.assertFalse(log[1]["child_session"])
-        self.assertEqual(log[2]["job"], "abcd1234")
-        self.assertEqual(log[3]["args"][:2], ["--resume", self.SESSION])
-        self.assertIn("usage limit", log[3]["args"][2])
-        self.assertEqual(log[3]["cwd"], str(self.box.work))
-        self.assertIsNotNone(log[3]["daemon"])
+        self.assertEqual([e["cmd"] for e in log], ["stop", "bg"])
+        self.assertEqual(log[0]["job"], "abcd1234")
+        self.assertEqual(log[1]["args"][:4], ["--resume", self.SESSION, "--settings", log[1]["args"][3]])
+        self.assertIn("usage limit", log[1]["args"][4])
+        self.assertEqual(log[1]["cwd"], str(self.box.work))
+        self.assertEqual(self.moved_to(log[1]), "2")
         self.assertTrue(wait_for(lambda: not self.queue()))
         self.assertIsNotNone(self.box.mark("main"))
 
@@ -501,23 +500,45 @@ class BackgroundTest(SandboxTest):
         result = self.bg_hook("PostToolUse", FAKE_UTIL="main=0.99")
         self.assertFalse(json.loads(result.stdout)["continue"])
         self.assertTrue(wait_for(lambda: self.resumed()))
-        self.assertEqual([e["account"] for e in self.box.bg_log() if e["cmd"] == "daemon run"], ["2"])
+        self.assertEqual(self.moved_to(self.resumed()[0]), "2")
 
-    def test_session_from_old_account_moves_without_another_restart(self):
+    def test_two_sessions_move_to_the_same_account(self):
         self.bg_hook("StopFailure", FAKE_REJECT="main")
         self.assertTrue(wait_for(lambda: len(self.resumed()) == 1))
         other = "ffff0000-1111-2222-3333-444455556666"
         self.bg_hook("PostToolUse", session=other, FAKE_REJECT="main")
         self.assertTrue(wait_for(lambda: len(self.resumed()) == 2))
-        self.assertEqual([e["cmd"] for e in self.box.bg_log()].count("daemon run"), 1)
         self.assertEqual(self.resumed()[1]["args"][1], other)
+        self.assertEqual([self.moved_to(e) for e in self.resumed()], ["2", "2"])
 
-    def test_session_on_used_up_daemon_account_moves_on(self):
+    def test_moved_session_is_charged_to_its_own_account(self):
+        self.bg_hook("StopFailure", CCM_BG_ACCOUNT="2", FAKE_REJECT="2")
+        self.assertTrue(wait_for(lambda: self.resumed()))
+        self.assertEqual(self.moved_to(self.resumed()[0]), "3")
+        self.assertIsNotNone(self.box.mark("2"))
+        self.assertIsNone(self.box.mark("main"))
+
+    def test_daemon_account_does_not_decide_the_sessions_account(self):
+        # A daemon an older ccm started on 3 still runs the session on the main login.
+        self.bg_hook("StopFailure", CCM_DAEMON_ACCOUNT="3", FAKE_REJECT="main")
+        self.assertTrue(wait_for(lambda: self.resumed()))
+        self.assertIsNotNone(self.box.mark("main"))
+        self.assertIsNone(self.box.mark("3"))
+        self.assertEqual(self.moved_to(self.resumed()[0]), "2")
+
+    def test_session_moving_to_main_runs_on_its_login(self):
+        self.bg_hook("StopFailure", CCM_BG_ACCOUNT="3", FAKE_REJECT="3")
+        self.assertTrue(wait_for(lambda: self.resumed()))
+        self.assertNotIn("--settings", self.resumed()[0]["args"])
+        self.assertEqual(self.moved_to(self.resumed()[0]), "main")
+
+    def test_removing_an_account_deletes_its_session_token(self):
         self.bg_hook("StopFailure", FAKE_REJECT="main")
-        self.assertTrue(wait_for(lambda: len(self.resumed()) == 1))
-        self.bg_hook("StopFailure", CCM_DAEMON_ACCOUNT="2", FAKE_REJECT="main,2")
-        self.assertTrue(wait_for(lambda: len(self.resumed()) == 2))
-        self.assertEqual([e["account"] for e in self.box.bg_log() if e["cmd"] == "daemon run"], ["2", "3"])
+        self.assertTrue(wait_for(lambda: self.resumed()))
+        settings = Path(self.resumed()[0]["args"][3])
+        self.assertTrue(settings.exists())
+        self.assertEqual(self.box.ccm("remove", "2", "--yes").returncode, 0)
+        self.assertFalse(settings.exists())
 
     def test_every_account_used_up_keeps_session_queued(self):
         self.bg_hook("StopFailure", FAKE_REJECT="main,2,3", CCM_NO_WAIT="1")
