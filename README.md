@@ -27,6 +27,11 @@ claude --bg "…"  # background tasks as usual: they switch on their own
 ccm status       # your accounts and their 5h/7d usage
 ```
 
+> [!NOTE]
+> **Thrown back to the session list?** When a background task switches accounts, Claude Code restarts it, so the agents view goes back to the list and says "That session was stopped". Nothing is lost: the task already carries on, on the next account, and the cursor is on it. Press **Enter** to open it again.
+>
+> This holds for tasks started in the agents view that `ccm` opened. A task started anywhere else switches once as a new row in the list.
+
 Inside Claude Code, `/ccm` shows every account's usage, and `[ switch ]` moves the session to another account.
 
 `ccm help` lists every command.
