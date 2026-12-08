@@ -32,7 +32,7 @@ ccm status       # your accounts and their 5h/7d usage
 >
 > This holds for tasks started in the agents view that `ccm` opened. A task started anywhere else switches once as a new row in the list.
 
-Inside Claude Code, `/ccm` shows every account's usage, and `[ switch ]` moves the session to another account.
+Inside Claude Code, `/ccm` shows every account's usage and the date and time its 5h and 7d windows reset, and `[ switch ]` moves the session to another account.
 
 `ccm help` lists every command.
 

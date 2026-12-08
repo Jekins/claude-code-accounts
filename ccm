@@ -930,6 +930,11 @@ def rotation(accounts, after):
     return accounts[i + 1:] + accounts[:i + 1]
 
 
+def fmt_date(epoch):
+    moment = time.localtime(epoch)
+    return f"{time.strftime('%b', moment)} {moment.tm_mday} {time.strftime('%H:%M', moment)}"
+
+
 def fmt_time(epoch):
     moment = time.localtime(epoch)
     if time.strftime("%Y%m%d", moment) == time.strftime("%Y%m%d"):
@@ -2066,7 +2071,8 @@ def windows_of(info, now):
             continue
         reset = _epoch(window.get("resetsAt"))
         share = None if reset and reset <= now else float(window["utilization"])
-        found.append({"label": label, "used": share, "level": "dim" if share is None else share_level(share)})
+        found.append({"label": label, "used": share, "level": "dim" if share is None else share_level(share),
+                      "resets": fmt_date(reset) if reset and share is not None else None})
     return found
 
 
@@ -2357,7 +2363,8 @@ HELP = f"""ccm {VERSION}: Claude Code on several accounts
   ccm update                  install the latest version of ccm
   ccm uninstall               remove the hooks, /ccm and ccm; accounts stay
 
-Inside Claude Code, /ccm shows every account and its usage, checked at that moment.
+Inside Claude Code, /ccm shows every account and its usage, checked at that moment, and when
+its 5h and 7d windows reset.
 
 Background tasks move too: when their account runs out, ccm continues them on the next account
 with its token. Open the agents view with ccm (ccm agents, or ccm alone if Claude Code opens that
@@ -2538,9 +2545,16 @@ import type { CcmAccount, CcmReport, CcmView, CcmWindow } from '../types'
 const CCM = __CCM__
 const PANE = 'ccm'
 // The tag changes with the report's shape, so a newer plugin never draws an older report.
-const view = atom({ plugin: 'ccm', key: 'view' } as const, { phase: 'idle' } as CcmView, { shape: 'view-2' })
+const view = atom({ plugin: 'ccm', key: 'view' } as const, { phase: 'idle' } as CcmView, { shape: 'view-3' })
 const TONE = { ok: 'success', warn: 'warning', err: 'error', dim: 'inactive' } as const
 const HERE = '   ← this session'
+const RESETS = '  ↻ '
+
+// One meter's cells: label, a ten-cell bar and the share, then when the window resets, if known.
+function meterWidth(report: CcmReport) {
+  const longest = Math.max(0, ...report.accounts.flatMap(account => account.windows.map(window => window.resets?.length ?? 0)))
+  return 18 + (longest > 0 ? RESETS.length + longest : 0)
+}
 
 async function childEnv($: EngineInterface, isColorless: boolean) {
   const env: Record<string, string> = isColorless ? {} : { CCM_COLOR: '1' }
@@ -2578,7 +2592,7 @@ function paneColumns(report?: CcmReport) {
       2 + account.name.length + 3 + account.badge.length + (account.here ? HERE.length : 0)
         + (account.switchable ? 3 + switchLabel(report).length + 4 : 0),
       2 + (account.email ?? '—').length,
-      2 + 20,
+      2 + meterWidth(report),
       2 + (account.age ?? '').length,
       ...account.notes.map(note => 2 + note.length),
     ]),
@@ -2731,18 +2745,20 @@ export const register: Register = on => {
     const badgeWidth = Math.max(...accounts.map(account => account.badge.length))
     const indent = 2 + nameWidth + 3
     const hereWidth = accounts.some(account => account.here) ? HERE.length : 0
+    const meterCells = meterWidth(report)
     // A narrow dock gets one column per account instead of a row each.
-    const isWide = e.props.bodyColumns >= Math.max(indent + emailWidth + 3 + badgeWidth + hereWidth, indent + 50)
+    const isWide = e.props.bodyColumns >= Math.max(indent + emailWidth + 3 + badgeWidth + hereWidth, indent + 2 * (meterCells + 7))
     // One row of plain Texts: a fragment would stack its children in a column.
     const meter = (window: CcmWindow) => {
       const share = window.used
       const full = share === null ? 0 : filled(share)
       return (
-        <Box flexDirection="row" width={25}>
+        <Box flexDirection="row" width={isWide ? meterCells + 7 : meterCells}>
           <Text>{`${window.label} `}</Text>
           {full > 0 && <Text color={TONE[window.level]}>{'━'.repeat(full)}</Text>}
           {full < 10 && <Text dimColor>{'━'.repeat(10 - full)}</Text>}
           <Text dimColor={share === null}>{(share === null ? '–' : `${Math.round(share * 100)}%`).padStart(5)}</Text>
+          {window.resets ? <Text dimColor>{`${RESETS}${window.resets}`}</Text> : null}
         </Box>
       )
     }
@@ -2810,7 +2826,7 @@ export const register: Register = on => {
 """
 
 PLUGIN_TYPES = """export type CcmTone = 'ok' | 'warn' | 'err' | 'dim'
-export type CcmWindow = { label: string; used: number | null; level: CcmTone }
+export type CcmWindow = { label: string; used: number | null; level: CcmTone; resets: string | null }
 export type CcmAccount = {
   name: string
   email: string | null

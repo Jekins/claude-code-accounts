@@ -353,8 +353,9 @@ class SwitchTest(SandboxTest):
                          [{"label": "5h", "used": 0.25, "level": "ok"}, {"label": "7d", "used": 0.5, "level": "ok"}])
         # The fake account's 5h window resets in an hour, its 7d window a day after that, always with the date.
         for window, hours in zip(windows, (1, 25)):
-            at = time.localtime(time.time() + hours * 3600)
-            self.assertEqual(window["resets"], f"{time.strftime('%b', at)} {at.tm_mday} {time.strftime('%H:%M', at)}")
+            moments = [time.localtime(t + hours * 3600) for t in (time.time() - 30, time.time())]
+            shown = {f"{time.strftime('%b', at)} {at.tm_mday} {time.strftime('%H:%M', at)}" for at in moments}
+            self.assertIn(window["resets"], shown)
         self.assertEqual(accounts["2"]["email"], "2@example.com")
         # Outside a session ccm started, a button makes the account the next start: not the next one, not a used-up one.
         self.assertEqual(report["move"], "next")
