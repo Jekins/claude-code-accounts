@@ -36,6 +36,17 @@ Inside Claude Code, `/ccm` shows every account's usage, and `[ switch ]` moves t
 
 `ccm help` lists every command.
 
+## Change accounts
+
+```sh
+ccm login 2      # sign account 2 in again, also as another Claude account: it gets a new token
+ccm login main   # sign your main account in again
+ccm remove 2     # sign out of account 2 and delete it
+ccm add 5        # add an account named 5 and sign in to it
+```
+
+`ccm status` and `/ccm` warn when two accounts are signed in as the same Claude account: sign the wrong one in again.
+
 ## Uninstall
 
 ```sh

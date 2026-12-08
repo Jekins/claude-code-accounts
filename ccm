@@ -26,7 +26,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 MAIN = "main"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 TOKEN_RE = re.compile(r"^sk-ant-oat01-[A-Za-z0-9_-]{20,}$")
@@ -1710,24 +1710,41 @@ def other_emails(name, claude):
     return emails
 
 
+def forget_account(name):
+    """Drops what ccm knows of the Claude account `name` was signed in to: its limit, usage and token."""
+    paths = [mark_path(name), usage_dir() / f"{name}.json"] + ([token_path(name)] if name != MAIN else [])
+    for path in paths:
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
+    # Background sessions still name this file: emptied, they run on the main login.
+    if name != MAIN and old_bg_settings_path(name).exists():
+        write_text_atomic(old_bg_settings_path(name), "{}\n", 0o600)
+
+
 def connect_account(name, claude, position, total, force_login=False, extra=()):
-    """Signs one account in and makes its token, asking again when the browser picked an account already in use."""
+    """Signs one account in and makes its token, asking again when the browser picked an account already in use.
+    Main is the regular Claude Code sign-in: it needs no token and is not signed out first."""
     print()
     line(paint(f"Account {position} of {total}", "bold") + paint(f"  · ccm name: {name}", "dim"))
     with spinner("Checking the account…", 4):
         status = auth_status(name, claude)
         taken = other_emails(name, claude)
+    before = status.get("email") if status.get("loggedIn") else None
     main_email = next((email for email, other in taken.items() if other == MAIN), None)
     explained = False
     while force_login or not status.get("loggedIn") or status.get("email") in taken:
         force_login = False
-        if status.get("loggedIn"):
+        if status.get("loggedIn") and name != MAIN:
             subprocess.call([claude, "auth", "logout"], env=account_env(name),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         prepare_account(name)
-        if not explained:
+        if not explained and name == MAIN:
+            line(f"The browser opens: sign in to your {paint('main', 'bold')} Claude account, "
+                 f"the one you use without ccm.", 4)
+        elif not explained:
             line(f"The browser opens: sign in to {paint('another', 'bold')} of your Claude accounts, "
                  f"not {main_email or 'the main one'}.", 4)
+        if not explained:
             hint("If the browser signs in to the wrong account by itself, open the link from the Claude Code screen in a private window.", 4)
             explained = True
         pause("open the browser", 4)
@@ -1748,10 +1765,17 @@ def connect_account(name, claude, position, total, force_login=False, extra=()):
                 continue
             return False
     done(f"Signed in: {status.get('email') or '?'}", 4)
+    if before and status.get("email") != before:
+        forget_account(name)
+    if name == MAIN:
+        return True
     if read_token(name):
         done("Token already saved", 4)
     else:
         obtain_token(name, claude, status.get("email"))
+    # Background tasks that start on this account from now on take its new token, or another account.
+    if bg_account() == name and not write_bg_settings(name):
+        write_bg_settings(start_bg_account())
     return True
 
 
@@ -1948,10 +1972,10 @@ def cmd_login(argv):
     accounts = list_accounts()
     if argv and not argv[0].startswith("-"):
         name = require_account(argv[0])
-        if name == MAIN:
-            die("the main account is your regular Claude Code sign-in: claude auth login")
-        connect_account(name, claude, accounts.index(name) + 1, len(accounts), force_login=True, extra=argv[1:])
-        return 0
+        done_ok = connect_account(name, claude, accounts.index(name) + 1, len(accounts), force_login=True,
+                                  extra=argv[1:])
+        warn_duplicates({n: auth_status(n, claude) for n in accounts})
+        return 0 if done_ok else 1
     todo = [n for n in accounts[1:] if not auth_status(n, claude).get("loggedIn") or not read_token(n)]
     if not todo:
         say("every account is signed in and has a token")
@@ -1979,12 +2003,15 @@ def cmd_token(argv):
 
 def duplicate_warnings(statuses):
     seen = {}
-    for name, status in statuses.items():
+    order = list_accounts()
+    for name in sorted(statuses, key=lambda n: order.index(n) if n in order else len(order)):
+        status = statuses[name]
         email = status.get("email") if status.get("loggedIn") else None
         if email:
             seen.setdefault(email, []).append(name)
     return [f"accounts {', '.join(names)} are signed in as the same {email}: switching between them "
-            f"is pointless. Sign in again: ccm login {names[-1]}" for email, names in seen.items() if len(names) > 1]
+            f"is pointless. Sign the wrong one in again: {' or '.join('ccm login ' + n for n in names)}"
+            for email, names in seen.items() if len(names) > 1]
 
 
 def warn_duplicates(statuses):
@@ -2238,8 +2265,14 @@ def cmd_add(argv):
     if name in list_accounts():
         die(f"account {name} already exists")
     prepare_account(name)
-    say(f"account {name} added. Sign in to it: ccm login {name}")
-    return 0
+    if not guided():
+        say(f"account {name} added. Sign in to it: ccm login {name}")
+        return 0
+    accounts = list_accounts()
+    if connect_account(name, claude_bin(), accounts.index(name) + 1, len(accounts)):
+        return 0
+    say(f"account {name} is added but not signed in. Later: ccm login {name}")
+    return 1
 
 
 def cmd_remove(argv):
@@ -2258,12 +2291,7 @@ def cmd_remove(argv):
     subprocess.call([claude, "auth", "logout"], env=account_env(name),
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     remove_account_dir(account_dir(name))
-    for path in (mark_path(name), token_path(name)):
-        with contextlib.suppress(FileNotFoundError):
-            path.unlink()
-    # Background sessions still name these files: emptied, they run on the main login.
-    if old_bg_settings_path(name).exists():
-        write_text_atomic(old_bg_settings_path(name), "{}\n", 0o600)
+    forget_account(name)
     write_current(read_current(list_accounts()))
     if bg_account() == name:
         write_bg_settings(start_bg_account())
@@ -2317,13 +2345,13 @@ HELP = f"""ccm {VERSION}: Claude Code on several accounts
 
   ccm [claude arguments]      Claude Code; when an account runs out, the session carries on with the next
   ccm setup [N]               step-by-step setup: hooks, accounts, sign-ins, tokens (N: accounts in all)
-  ccm login [NAME]            sign in to accounts that are not signed in and create missing tokens, or NAME again
+  ccm login [NAME]            sign in accounts that need it; NAME (main too): sign it in again, also as another account
   ccm token NAME [--remove]   create NAME's background-task token again, or delete it
   ccm status [--quota]        accounts, sign-ins, tokens, limits; --quota: what is left in the 5h/7d windows
   ccm use NAME                the next ccm starts on NAME
   ccm switch NAME             move this session to NAME now (inside a session started with ccm)
   ccm as NAME [arguments]     claude under NAME only, without switching
-  ccm add NAME / remove NAME  add an account with a name of your choice / sign out of it and remove it
+  ccm add NAME / remove NAME  add an account with a name of your choice and sign in / sign out of it and remove it
   ccm sync                    copy MCP servers and project settings from the main account to the others
   ccm statusline on|off       always show every account's usage at the bottom of Claude Code sessions
   ccm update                  install the latest version of ccm

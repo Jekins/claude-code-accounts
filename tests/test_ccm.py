@@ -348,8 +348,13 @@ class SwitchTest(SandboxTest):
         self.assertFalse(accounts["main"]["here"])
         self.assertEqual(accounts["main"]["tone"], "err")
         self.assertIn("ran out, back at", accounts["main"]["badge"])
-        self.assertEqual(accounts["2"]["windows"], [{"label": "5h", "used": 0.25, "level": "ok"},
-                                                    {"label": "7d", "used": 0.5, "level": "ok"}])
+        windows = accounts["2"]["windows"]
+        self.assertEqual([{k: w[k] for k in ("label", "used", "level")} for w in windows],
+                         [{"label": "5h", "used": 0.25, "level": "ok"}, {"label": "7d", "used": 0.5, "level": "ok"}])
+        # The fake account's 5h window resets in an hour, its 7d window a day after that, always with the date.
+        for window, hours in zip(windows, (1, 25)):
+            at = time.localtime(time.time() + hours * 3600)
+            self.assertEqual(window["resets"], f"{time.strftime('%b', at)} {at.tm_mday} {time.strftime('%H:%M', at)}")
         self.assertEqual(accounts["2"]["email"], "2@example.com")
         # Outside a session ccm started, a button makes the account the next start: not the next one, not a used-up one.
         self.assertEqual(report["move"], "next")
@@ -638,6 +643,76 @@ class BackgroundTest(SandboxTest):
         self.assertEqual(self.box.ccm("token", "main").returncode, 2)
         status = self.box.ccm("status")
         self.assertNotIn(TOKEN2, status.stdout + status.stderr)
+
+
+class AccountsTest(SandboxTest):
+    def setUp(self):
+        super().setUp()
+        self.setup_accounts(3)
+        self.save_token("2")
+        self.save_token("3")
+
+    def token(self, name):
+        path = self.box.home / ".claude-accounts" / "tokens" / name
+        return path.read_text().strip() if path.exists() else None
+
+    def logins(self):
+        path = Path(str(self.box.log) + ".auth")
+        return json.loads(path.read_text())["logins"] if path.exists() else {}
+
+    def login(self, name, answers, **extra):
+        return self.box.ccm("login", name, stdin=answers, CCM_WIZARD="1", **extra)
+
+    def test_account_signed_in_to_another_claude_account_gets_a_new_token(self):
+        self.box.ccm("check", "2", FAKE_UTIL="2=0.99")
+        self.assertIsNotNone(self.box.mark("2"))
+        # Enter before the sign-in, Enter before the token.
+        result = self.login("2", "\n\n", FAKE_LOGIN_AS="2=five")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("✓ Signed in: five@example.com", result.stdout)
+        self.assertEqual(self.token("2"), fake_token("five"))
+        # The old account's limit is not the new one's.
+        self.assertIsNone(self.box.mark("2"))
+
+    def test_signing_in_to_the_same_account_again_keeps_its_token(self):
+        result = self.login("2", "\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Token already saved", result.stdout)
+        self.assertEqual(self.logins(), {"2": 1})
+        self.assertEqual(self.token("2"), fake_token("2"))
+
+    def test_background_tasks_move_to_the_new_token(self):
+        self.box.ccm("check", "main", FAKE_UTIL="main=0.99")
+        self.box.ccm("agents")
+        background = self.box.home / ".claude" / "ccm-background.json"
+        self.assertEqual(json.loads(background.read_text())["env"]["CLAUDE_CODE_OAUTH_TOKEN"], TOKEN2)
+        self.login("2", "\n\n", FAKE_LOGIN_AS="2=five")
+        self.assertEqual(json.loads(background.read_text())["env"]["CLAUDE_CODE_OAUTH_TOKEN"], fake_token("five"))
+
+    def test_main_account_signs_in_again(self):
+        # A /login inside a session once signed main in as account 2.
+        Path(str(self.box.log) + ".auth").write_text(json.dumps({"emails": {"main": "2@example.com"}, "logins": {}}))
+        status = self.box.ccm("status")
+        self.assertIn("Sign the wrong one in again: ccm login main or ccm login 2", status.stdout + status.stderr)
+        result = self.login("main", "\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("✓ Signed in: main@example.com", result.stdout)
+        self.assertNotIn("token", result.stdout.lower())
+        self.assertEqual(self.logins(), {"main": 1})
+        status = self.box.ccm("status")
+        self.assertNotIn("signed in as the same", status.stdout + status.stderr)
+
+    def test_added_account_signs_in_at_once(self):
+        result = self.box.ccm("add", "5", stdin="\n\n", CCM_WIZARD="1", FAKE_LOGGED_OUT="5")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("✓ Signed in: 5@example.com", result.stdout)
+        self.assertEqual(self.token("5"), fake_token("5"))
+
+    def test_adding_an_account_without_a_terminal_says_how_to_sign_in(self):
+        result = self.box.ccm("add", "5")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ccm login 5", result.stderr)
+        self.assertTrue(self.box.account("5").is_dir())
 
 
 class WizardTest(SandboxTest):

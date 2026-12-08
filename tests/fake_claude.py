@@ -9,6 +9,7 @@ FAKE_NO_TRANSCRIPT accounts whose limited session saved no transcript
 FAKE_UTIL         account=share pairs: the 5h window use the quota probe reports
 FAKE_OVERAGE      accounts whose quota probe reports paid extra usage in use
 FAKE_SAME_EMAIL   accounts whose first `auth login` lands on main's email
+FAKE_LOGIN_AS     account=seat pairs: `auth login` signs the account in as <seat>@example.com
 FAKE_TOKEN_GARBLED accounts whose `setup-token` prints no token
 FAKE_SWITCH       account=target pairs: the session runs `ccm switch target`, as /ccm's button does
 
@@ -95,17 +96,6 @@ if args[:1] == ["--bg"]:
     print(f"backgrounded · {'c0py' + session[:4] if flag else session[:8]} · task")
     sys.exit(0)
 
-if args[:1] == ["setup-token"]:
-    if listed("FAKE_TOKEN_GARBLED"):
-        print("Something went wrong")
-        sys.exit(1)
-    token = fake_token(account)
-    # Like Claude Code's screen: colored, wrapped to the window width, a blank line after.
-    wrapped = "\n".join(token[i:i + 30] for i in range(0, len(token), 30))
-    sys.stdout.write("\x1b[32m✔\x1b[39m Long-lived authentication token created\n\n"
-                     "Your OAuth token (valid for 1 year):\n\x1b[33m" + wrapped + "\x1b[39m\n\n"
-                     "\x1b[2mStore this token securely. You won't be able to see it again.\x1b[22m\n")
-    sys.exit(0)
 
 AUTH = Path(os.environ.get("FAKE_LOG", "/dev/null") + ".auth")
 
@@ -115,6 +105,25 @@ def auth_state():
         return json.loads(AUTH.read_text())
     except (OSError, ValueError):
         return {"emails": {}, "logins": {}}
+
+
+def seat():
+    """The Claude account this config dir is signed in to: its email's name, the dir's name by default."""
+    email = auth_state()["emails"].get(account)
+    return email.split("@")[0] if email else account
+
+
+if args[:1] == ["setup-token"]:
+    if listed("FAKE_TOKEN_GARBLED"):
+        print("Something went wrong")
+        sys.exit(1)
+    token = fake_token(seat())
+    # Like Claude Code's screen: colored, wrapped to the window width, a blank line after.
+    wrapped = "\n".join(token[i:i + 30] for i in range(0, len(token), 30))
+    sys.stdout.write("\x1b[32m✔\x1b[39m Long-lived authentication token created\n\n"
+                     "Your OAuth token (valid for 1 year):\n\x1b[33m" + wrapped + "\x1b[39m\n\n"
+                     "\x1b[2mStore this token securely. You won't be able to see it again.\x1b[22m\n")
+    sys.exit(0)
 
 
 
@@ -133,7 +142,8 @@ if args[:2] in (["auth", "login"], ["auth", "logout"]):
         count = state["logins"].get(account, 0) + 1
         state["logins"][account] = count
         same = listed("FAKE_SAME_EMAIL") and count == 1
-        state["emails"][account] = "main@example.com" if same else f"{account}@example.com"
+        login_as = dict(p.split("=") for p in os.environ.get("FAKE_LOGIN_AS", "").split(",") if "=" in p)
+        state["emails"][account] = "main@example.com" if same else f"{login_as.get(account, account)}@example.com"
     else:
         state["emails"][account] = None
     AUTH.write_text(json.dumps(state))
@@ -141,7 +151,7 @@ if args[:2] in (["auth", "login"], ["auth", "logout"]):
 
 if "-p" in args:
     given = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
-    if given and given != fake_token(account):
+    if given and given != fake_token(seat()):
         print("Invalid API key", file=sys.stderr)
         sys.exit(1)
     status = "rejected" if listed("FAKE_REJECT") else "allowed"
